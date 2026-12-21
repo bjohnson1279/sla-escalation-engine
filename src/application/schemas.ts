@@ -1,0 +1,119 @@
+import { z } from 'zod';
+
+const EXPLICIT_ISO_UTC_REGEX =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+export const ExplicitUtcIsoTimestampSchema = z
+  .string()
+  .regex(
+    EXPLICIT_ISO_UTC_REGEX,
+    'Timestamp must be an explicit ISO-8601 date-time with "Z" or "±HH:MM" offset (offset-less strings are rejected).',
+  );
+
+export const TimeWindowSchema = z.object({
+  start: z.string().regex(/^([01]\d|2[0-4]):([0-5]\d)$/, 'Expected HH:mm format'),
+  end: z.string().regex(/^([01]\d|2[0-4]):([0-5]\d)$/, 'Expected HH:mm format'),
+});
+
+export const WeekdaySchema = z.enum(['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN']);
+
+export const BusinessCalendarSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  timezone: z.string().min(1),
+  weeklyWindows: z.object({
+    MON: z.array(TimeWindowSchema).optional(),
+    TUE: z.array(TimeWindowSchema).optional(),
+    WED: z.array(TimeWindowSchema).optional(),
+    THU: z.array(TimeWindowSchema).optional(),
+    FRI: z.array(TimeWindowSchema).optional(),
+    SAT: z.array(TimeWindowSchema).optional(),
+    SUN: z.array(TimeWindowSchema).optional(),
+  }),
+  holidays: z.array(z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD')).default([]),
+  blackoutDates: z
+    .array(z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD'))
+    .optional(),
+});
+
+export const SlaMilestoneSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  metric: z.enum(['FIRST_RESPONSE', 'RESOLUTION']),
+  severity: z.enum(['WARNING', 'BREACH']),
+  thresholdBusinessMinutes: z.number().positive(),
+  escalationTier: z.number().int().min(1),
+  notifyTarget: z.string().min(1).optional(),
+});
+
+export const SlaPolicyConfigSchema = z.object({
+  id: z.string().min(1),
+  version: z.string().min(1),
+  name: z.string().min(1),
+  description: z.string().optional(),
+  calendar: BusinessCalendarSchema,
+  pauseReasons: z.array(z.string().min(1)).default([]),
+  milestones: z.array(SlaMilestoneSchema).min(1),
+});
+
+export const TicketEventSchema = z.object({
+  eventKey: z.string().min(1),
+  type: z.enum([
+    'OPENED',
+    'ASSIGNED',
+    'PAUSED',
+    'RESUMED',
+    'FIRST_RESPONSE',
+    'RESOLVED',
+    'REOPENED',
+  ]),
+  timestamp: ExplicitUtcIsoTimestampSchema,
+  actor: z.string().min(1).optional(),
+  reason: z.string().min(1).optional(),
+  metadata: z.record(z.union([z.string(), z.number(), z.boolean()])).optional(),
+});
+
+export const SlaEvaluationInputSchema = z.object({
+  ticketId: z.string().min(1),
+  asOfUtc: ExplicitUtcIsoTimestampSchema,
+  events: z.array(TicketEventSchema).min(1),
+});
+
+export const EvaluateSlaRequestSchema = z
+  .object({
+    policyId: z.string().min(1).optional(),
+    policy: SlaPolicyConfigSchema.optional(),
+    ticket: SlaEvaluationInputSchema,
+  })
+  .refine((val) => Boolean(val.policyId || val.policy), {
+    message: 'Either policyId or inline policy must be provided.',
+  });
+
+export const EvaluateBatchSlaRequestSchema = z
+  .object({
+    policyId: z.string().min(1).optional(),
+    policy: SlaPolicyConfigSchema.optional(),
+    tickets: z.array(z.unknown()).min(1),
+  })
+  .refine((val) => Boolean(val.policyId || val.policy), {
+    message: 'Either policyId or inline policy must be provided.',
+  });
+
+export const DiffSlaPoliciesRequestSchema = z
+  .object({
+    baselinePolicyId: z.string().min(1).optional(),
+    baselinePolicy: SlaPolicyConfigSchema.optional(),
+    candidatePolicyId: z.string().min(1).optional(),
+    candidatePolicy: SlaPolicyConfigSchema.optional(),
+    tickets: z.array(SlaEvaluationInputSchema).min(1),
+  })
+  .refine((val) => Boolean(val.baselinePolicyId || val.baselinePolicy), {
+    message: 'Either baselinePolicyId or inline baselinePolicy must be provided.',
+  })
+  .refine((val) => Boolean(val.candidatePolicyId || val.candidatePolicy), {
+    message: 'Either candidatePolicyId or inline candidatePolicy must be provided.',
+  });
+
+export type EvaluateSlaRequest = z.infer<typeof EvaluateSlaRequestSchema>;
+export type EvaluateBatchSlaRequest = z.infer<typeof EvaluateBatchSlaRequestSchema>;
+export type DiffSlaPoliciesRequest = z.infer<typeof DiffSlaPoliciesRequestSchema>;

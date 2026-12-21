@@ -1,0 +1,188 @@
+export type Weekday = 'MON' | 'TUE' | 'WED' | 'THU' | 'FRI' | 'SAT' | 'SUN';
+
+export interface TimeWindow {
+  /** 24-hour local wall-clock start time in HH:mm format (e.g. "09:00"). */
+  start: string;
+  /** 24-hour local wall-clock end time in HH:mm format (e.g. "17:00" or "24:00"). */
+  end: string;
+}
+
+export interface BusinessCalendar {
+  id: string;
+  name: string;
+  /** Valid IANA timezone identifier (e.g. "America/New_York", "Europe/London", "UTC"). */
+  timezone: string;
+  /** Active business windows per weekday in local calendar time. */
+  weeklyWindows: Partial<Record<Weekday, TimeWindow[]>>;
+  /** Local calendar dates ("YYYY-MM-DD") excluded as holidays. */
+  holidays: string[];
+  /** Optional additional local blackout dates ("YYYY-MM-DD"). */
+  blackoutDates?: string[];
+}
+
+export type SlaMetric = 'FIRST_RESPONSE' | 'RESOLUTION';
+
+export type MilestoneSeverity = 'WARNING' | 'BREACH';
+
+export interface SlaMilestone {
+  id: string;
+  name: string;
+  metric: SlaMetric;
+  severity: MilestoneSeverity;
+  /** Threshold in active business minutes (must be > 0). */
+  thresholdBusinessMinutes: number;
+  /** Escalation tier level (e.g. 1, 2, 3). */
+  escalationTier: number;
+  /** Optional notification target identifier (e.g. "tier-1-queue", "oncall-manager"). */
+  notifyTarget?: string;
+}
+
+export interface SlaPolicyConfig {
+  id: string;
+  version: string;
+  name: string;
+  description?: string;
+  calendar: BusinessCalendar;
+  /**
+   * Data-driven list of allowed pause reasons (e.g. ["WAITING_ON_CUSTOMER", "PENDING_VENDOR"]).
+   * If empty, any non-empty pause reason string is permitted.
+   */
+  pauseReasons: string[];
+  milestones: SlaMilestone[];
+}
+
+export type TicketEventType =
+  | 'OPENED'
+  | 'ASSIGNED'
+  | 'PAUSED'
+  | 'RESUMED'
+  | 'FIRST_RESPONSE'
+  | 'RESOLVED'
+  | 'REOPENED';
+
+export interface TicketEvent {
+  /** Idempotent event key used to deduplicate replayed or duplicate deliveries. */
+  eventKey: string;
+  type: TicketEventType;
+  /** Explicit ISO-8601 timestamp with UTC designator ("Z") or explicit offset ("±HH:MM"). */
+  timestamp: string;
+  actor?: string;
+  /** Required for PAUSED events (e.g. "WAITING_ON_CUSTOMER", "PENDING_VENDOR"). */
+  reason?: string;
+  metadata?: Record<string, string | number | boolean>;
+}
+
+export type TicketLifecycleState = 'NEW' | 'OPEN' | 'PAUSED' | 'RESOLVED';
+
+export type SlaStatus = 'ON_TRACK' | 'WARNING' | 'BREACHED' | 'MET';
+
+export interface PauseInterval {
+  startUtc: string;
+  endUtc: string;
+  reason: string;
+  openEnded: boolean;
+  excludedBusinessMinutes: number;
+}
+
+export interface ActiveInterval {
+  startUtc: string;
+  endUtc: string;
+}
+
+export type AuditEntryType =
+  | 'EVENT_APPLIED'
+  | 'EVENT_DEDUPLICATED'
+  | 'BUSINESS_WINDOW_ROLLOVER'
+  | 'ELAPSED_BUSINESS_MINUTES'
+  | 'PAUSE_EXCLUSION'
+  | 'HOLIDAY_SKIP'
+  | 'MILESTONE_TRIGGERED';
+
+export interface AuditEntry {
+  sequence: number;
+  type: AuditEntryType;
+  timestampUtc: string;
+  message: string;
+  businessMinutes?: number;
+  details?: Record<string, unknown>;
+}
+
+export interface TriggeredMilestone {
+  milestoneId: string;
+  name: string;
+  metric: SlaMetric;
+  severity: MilestoneSeverity;
+  escalationTier: number;
+  thresholdBusinessMinutes: number;
+  elapsedBusinessMinutesAtEvaluation: number;
+  triggeredAtUtc: string;
+  notifyTarget?: string;
+}
+
+export interface SlaEvaluationInput {
+  ticketId: string;
+  /** Explicit UTC ISO-8601 evaluation timestamp. */
+  asOfUtc: string;
+  events: TicketEvent[];
+}
+
+export interface SlaEvaluation {
+  evaluationId: string;
+  policyId: string;
+  policyVersion: string;
+  policyDigest: string;
+  ticketId: string;
+  evaluatedAtUtc: string;
+  currentState: TicketLifecycleState;
+  openedAtUtc: string;
+  firstResponseAtUtc: string | null;
+  resolvedAtUtc: string | null;
+  slaStatus: SlaStatus;
+  firstResponseElapsedBusinessMinutes: number;
+  resolutionElapsedBusinessMinutes: number;
+  totalPausedBusinessMinutes: number;
+  deduplicatedEventKeys: string[];
+  pauseIntervals: PauseInterval[];
+  triggeredMilestones: TriggeredMilestone[];
+  highestEscalationTier: number;
+  breachedMilestoneIds: string[];
+  warningMilestoneIds: string[];
+  auditTrace: AuditEntry[];
+}
+
+export interface PolicyDecisionDiff {
+  statusChanged: boolean;
+  fromStatus: SlaStatus;
+  toStatus: SlaStatus;
+  newlyBreachedMilestoneIds: string[];
+  resolvedBreachMilestoneIds: string[];
+  newlyTriggeredWarningIds: string[];
+  resolvedWarningIds: string[];
+  escalationTierDelta: number;
+}
+
+export interface TicketPolicyDiff {
+  ticketId: string;
+  baselineEvaluationId: string;
+  candidateEvaluationId: string;
+  baselineStatus: SlaStatus;
+  candidateStatus: SlaStatus;
+  baselineBreached: boolean;
+  candidateBreached: boolean;
+  elapsedBusinessMinutesDelta: number;
+  firstResponseElapsedBusinessMinutesDelta: number;
+  policyDecisionDiff: PolicyDecisionDiff;
+}
+
+export interface SlaPolicyDiffSummary {
+  baselinePolicyId: string;
+  baselinePolicyDigest: string;
+  candidatePolicyId: string;
+  candidatePolicyDigest: string;
+  totalTickets: number;
+  baselineBreachCount: number;
+  candidateBreachCount: number;
+  breachDeltaCount: number;
+  elapsedBusinessMinutesDelta: number;
+  ticketDiffs: TicketPolicyDiff[];
+}
