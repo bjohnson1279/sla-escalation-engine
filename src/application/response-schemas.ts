@@ -36,7 +36,7 @@ export const AuditEntrySchema = z
     timestampUtc: z.string(),
     message: z.string(),
     businessMinutes: z.number().optional(),
-    details: z.record(z.unknown()).optional(),
+    details: z.record(z.string(), z.unknown()).optional(),
   })
   .strict();
 
@@ -112,7 +112,7 @@ const ErrorBodySchema = z
   .object({
     code: z.string(),
     message: z.string(),
-    details: z.record(z.unknown()).optional(),
+    details: z.record(z.string(), z.unknown()).optional(),
   })
   .strict();
 
@@ -211,6 +211,6 @@ export const ProblemDetailsSchema = z
     detail: z.string(),
     instance: z.string(),
     code: z.string(),
-    details: z.record(z.unknown()).optional(),
+    details: z.record(z.string(), z.unknown()).optional(),
   })
   .strict();

@@ -1,8 +1,7 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
-import { ZodError, type ZodTypeAny } from 'zod';
-import { zodToJsonSchema } from 'zod-to-json-schema';
+import { z, ZodError, type ZodType } from 'zod';
 import { DiffSlaPoliciesUseCase } from '../../application/diff-sla-policies.use-case.js';
 import { EvaluateBatchSlaUseCase } from '../../application/evaluate-batch-sla.use-case.js';
 import { EvaluateSlaUseCase } from '../../application/evaluate-sla.use-case.js';
@@ -51,11 +50,12 @@ function sendProblem(
  * for documentation. Request validation still runs through Zod in each handler so
  * error responses keep their RFC 7807 shape.
  */
-function jsonSchema(schema: ZodTypeAny): Record<string, unknown> {
-  const { $schema: _ignored, ...rest } = zodToJsonSchema(schema, {
-    target: 'jsonSchema7',
-    $refStrategy: 'none',
-    effectStrategy: 'input',
+function jsonSchema(schema: ZodType): Record<string, unknown> {
+  const { $schema: _ignored, ...rest } = z.toJSONSchema(schema, {
+    target: 'draft-7',
+    io: 'input',
+    reused: 'inline',
+    unrepresentable: 'any',
   }) as Record<string, unknown>;
   return rest;
 }
