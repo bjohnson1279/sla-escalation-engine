@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { DateTime } from 'luxon';
 import { BusinessClock } from './business-clock.js';
 import { InvalidPolicyError } from './errors.js';
 import { SlaStateMachine } from './sla-state-machine.js';
@@ -6,6 +7,9 @@ import { formatUtcIso, parseUtcIsoTimestamp } from './timestamps.js';
 import type {
   ActiveInterval,
   AuditEntry,
+  MetricClockState,
+  MilestoneProjection,
+  PauseBehavior,
   PauseInterval,
   SlaEvaluation,
   SlaEvaluationInput,
@@ -65,6 +69,34 @@ function clampActiveIntervals(
   return clamped;
 }
 
+/** Merge overlapping or touching intervals into a sorted, non-overlapping list. */
+function mergeIntervals(intervals: ActiveInterval[]): ActiveInterval[] {
+  const sorted = intervals
+    .map((i) => ({
+      startMs: parseUtcIsoTimestamp(i.startUtc).toMillis(),
+      endMs: parseUtcIsoTimestamp(i.endUtc).toMillis(),
+    }))
+    .filter((i) => i.endMs > i.startMs)
+    .sort((a, b) => a.startMs - b.startMs);
+
+  const merged: { startMs: number; endMs: number }[] = [];
+  for (const cur of sorted) {
+    const last = merged[merged.length - 1];
+    if (last && cur.startMs <= last.endMs) {
+      last.endMs = Math.max(last.endMs, cur.endMs);
+    } else {
+      merged.push({ ...cur });
+    }
+  }
+
+  return merged.map((i) => ({
+    startUtc: formatUtcIso(DateTime.fromMillis(i.startMs, { zone: 'utc' })),
+    endUtc: formatUtcIso(DateTime.fromMillis(i.endMs, { zone: 'utc' })),
+  }));
+}
+
+const PAUSE_BEHAVIORS: readonly PauseBehavior[] = ['PAUSE', 'CONTINUE'];
+
 export class EscalationEngine {
   public static validatePolicy(policy: SlaPolicyConfig): void {
     if (!policy.id || policy.id.trim().length === 0) {
@@ -74,6 +106,23 @@ export class EscalationEngine {
       throw new InvalidPolicyError('SlaPolicyConfig requires a non-empty version.');
     }
     BusinessClock.validateCalendar(policy.calendar);
+
+    if (policy.pauseBehavior !== undefined) {
+      if (policy.pauseBehavior === null || typeof policy.pauseBehavior !== 'object') {
+        throw new InvalidPolicyError('SlaPolicyConfig pauseBehavior must be an object when provided.');
+      }
+      for (const [metric, behavior] of Object.entries(policy.pauseBehavior)) {
+        if (metric !== 'FIRST_RESPONSE' && metric !== 'RESOLUTION') {
+          throw new InvalidPolicyError(`pauseBehavior has unknown metric "${metric}".`, { metric });
+        }
+        if (behavior !== undefined && !PAUSE_BEHAVIORS.includes(behavior)) {
+          throw new InvalidPolicyError(
+            `pauseBehavior.${metric} must be one of ${PAUSE_BEHAVIORS.join(', ')}.`,
+            { metric, behavior },
+          );
+        }
+      }
+    }
 
     if (!Array.isArray(policy.milestones) || policy.milestones.length === 0) {
       throw new InvalidPolicyError('SlaPolicyConfig must define at least one milestone.');
@@ -135,13 +184,27 @@ export class EscalationEngine {
     const evaluationId = EscalationEngine.computeEvaluationId(input, policyDigest);
 
     const rawAudit: Omit<AuditEntry, 'sequence'>[] = [...replay.auditEntries];
+
+    // Per-metric pause behavior: CONTINUE metrics treat paused time as active time.
+    const firstResponseBehavior: PauseBehavior = policy.pauseBehavior?.FIRST_RESPONSE ?? 'PAUSE';
+    const resolutionBehavior: PauseBehavior = policy.pauseBehavior?.RESOLUTION ?? 'PAUSE';
+    const pausedAsActive: ActiveInterval[] = replay.pauseIntervals.map((p) => ({
+      startUtc: p.startUtc,
+      endUtc: p.endUtc,
+    }));
+    const intervalsFor = (behavior: PauseBehavior): ActiveInterval[] =>
+      behavior === 'CONTINUE'
+        ? mergeIntervals([...replay.activeIntervals, ...pausedAsActive])
+        : replay.activeIntervals;
+    const resolutionIntervals = intervalsFor(resolutionBehavior);
+    const firstResponseBaseIntervals = intervalsFor(firstResponseBehavior);
     const skippedHolidays = new Set<string>();
 
     // Calculate resolution elapsed business minutes across all active intervals
     let resolutionElapsed = 0;
     let firstIntervalChecked = false;
 
-    for (const interval of replay.activeIntervals) {
+    for (const interval of resolutionIntervals) {
       const startDt = parseUtcIsoTimestamp(interval.startUtc);
       const endDt = parseUtcIsoTimestamp(interval.endUtc);
       const calc = BusinessClock.calculateBusinessMinutes(startDt, endDt, policy.calendar);
@@ -194,6 +257,10 @@ export class EscalationEngine {
         businessMinutes: calc.businessMinutes,
         message: `Excluded ${calc.businessMinutes} business minutes during PAUSED (${pause.reason}) from ${pause.startUtc} to ${pause.endUtc}.`,
         details: {
+          excludedFromMetrics: [
+            ...(firstResponseBehavior === 'PAUSE' ? ['FIRST_RESPONSE'] : []),
+            ...(resolutionBehavior === 'PAUSE' ? ['RESOLUTION'] : []),
+          ],
           reason: pause.reason,
           startUtc: pause.startUtc,
           endUtc: pause.endUtc,
@@ -220,7 +287,7 @@ export class EscalationEngine {
     const firstResponseCutoffUtc =
       replay.firstResponseAtUtc ?? replay.resolvedAtUtc ?? replay.evaluatedAtUtc;
     const firstResponseActiveIntervals = clampActiveIntervals(
-      replay.activeIntervals,
+      firstResponseBaseIntervals,
       firstResponseCutoffUtc,
     );
 
@@ -246,7 +313,7 @@ export class EscalationEngine {
       type: 'ELAPSED_BUSINESS_MINUTES',
       timestampUtc: replay.resolvedAtUtc ?? replay.evaluatedAtUtc,
       businessMinutes: resolutionElapsed,
-      message: `Computed RESOLUTION elapsed business time: ${resolutionElapsed} minutes (excluded ${totalPausedBusinessMinutes} paused business minutes).`,
+      message: `Computed RESOLUTION elapsed business time: ${resolutionElapsed} minutes (excluded ${resolutionBehavior === 'PAUSE' ? totalPausedBusinessMinutes : 0} paused business minutes).`,
       details: {
         metric: 'RESOLUTION',
         cutoffUtc: replay.resolvedAtUtc ?? replay.evaluatedAtUtc,
@@ -276,7 +343,7 @@ export class EscalationEngine {
       const intervalsForMetric =
         milestone.metric === 'FIRST_RESPONSE'
           ? firstResponseActiveIntervals
-          : replay.activeIntervals;
+          : resolutionIntervals;
 
       if (elapsed >= milestone.thresholdBusinessMinutes) {
         const triggeredAtUtc =
@@ -326,6 +393,80 @@ export class EscalationEngine {
       }
     }
 
+    // Clock state and forward projection of untriggered milestones
+    const isPaused = replay.currentState === 'PAUSED';
+    const firstResponseStopped =
+      replay.firstResponseAtUtc !== null || replay.resolvedAtUtc !== null;
+    const resolutionStopped = replay.resolvedAtUtc !== null;
+    const metricClocks: MetricClockState[] = [
+      {
+        metric: 'FIRST_RESPONSE',
+        running: !firstResponseStopped && (!isPaused || firstResponseBehavior === 'CONTINUE'),
+        stopped: firstResponseStopped,
+        pauseBehavior: firstResponseBehavior,
+        elapsedBusinessMinutes: firstResponseElapsed,
+      },
+      {
+        metric: 'RESOLUTION',
+        running: !resolutionStopped && (!isPaused || resolutionBehavior === 'CONTINUE'),
+        stopped: resolutionStopped,
+        pauseBehavior: resolutionBehavior,
+        elapsedBusinessMinutes: resolutionElapsed,
+      },
+    ];
+    const clockByMetric = new Map(metricClocks.map((c) => [c.metric, c]));
+    const triggeredIds = new Set(triggeredMilestones.map((m) => m.milestoneId));
+
+    const pendingMilestones: MilestoneProjection[] = [];
+    for (const milestone of sortedMilestones) {
+      const clock = clockByMetric.get(milestone.metric);
+      if (!clock || clock.stopped || triggeredIds.has(milestone.id)) {
+        continue;
+      }
+      const remainingBusinessMinutes = roundMinutes(
+        Math.max(0, milestone.thresholdBusinessMinutes - clock.elapsedBusinessMinutes),
+      );
+      const dueAtUtc = clock.running
+        ? BusinessClock.addBusinessMinutes(
+            replay.evaluatedAtUtc,
+            remainingBusinessMinutes,
+            policy.calendar,
+          )
+        : null;
+      pendingMilestones.push({
+        milestoneId: milestone.id,
+        name: milestone.name,
+        metric: milestone.metric,
+        severity: milestone.severity,
+        escalationTier: milestone.escalationTier,
+        thresholdBusinessMinutes: milestone.thresholdBusinessMinutes,
+        remainingBusinessMinutes,
+        clockRunning: clock.running,
+        dueAtUtc,
+        ...(milestone.notifyTarget ? { notifyTarget: milestone.notifyTarget } : {}),
+      });
+    }
+
+    pendingMilestones.sort((a, b) => {
+      if (a.dueAtUtc !== null && b.dueAtUtc !== null && a.dueAtUtc !== b.dueAtUtc) {
+        return (
+          parseUtcIsoTimestamp(a.dueAtUtc).toMillis() - parseUtcIsoTimestamp(b.dueAtUtc).toMillis()
+        );
+      }
+      if ((a.dueAtUtc === null) !== (b.dueAtUtc === null)) {
+        return a.dueAtUtc === null ? 1 : -1;
+      }
+      if (a.remainingBusinessMinutes !== b.remainingBusinessMinutes) {
+        return a.remainingBusinessMinutes - b.remainingBusinessMinutes;
+      }
+      if (a.escalationTier !== b.escalationTier) {
+        return a.escalationTier - b.escalationTier;
+      }
+      return a.milestoneId.localeCompare(b.milestoneId);
+    });
+
+    const nextMilestone = pendingMilestones.find((m) => m.dueAtUtc !== null) ?? null;
+
     let slaStatus: SlaStatus;
     if (breachedMilestoneIds.length > 0) {
       slaStatus = 'BREACHED';
@@ -363,6 +504,9 @@ export class EscalationEngine {
       highestEscalationTier,
       breachedMilestoneIds,
       warningMilestoneIds,
+      metricClocks,
+      pendingMilestones,
+      nextMilestone,
       auditTrace,
     };
   }

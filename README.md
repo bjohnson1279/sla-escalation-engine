@@ -38,6 +38,20 @@ const result = evaluateSla(
 );
 ```
 
+### Milestone projection
+
+Every evaluation includes `metricClocks` (whether each metric's clock is running, stopped, or paused), `pendingMilestones` (untriggered milestones with `remainingBusinessMinutes` and a projected `dueAtUtc`), and `nextMilestone` (the earliest one with a running clock). A caller can schedule a single re-evaluation at `nextMilestone.dueAtUtc` instead of polling. `dueAtUtc` is `null` while a metric's clock is paused.
+
+### Per-metric pause behavior
+
+By default a `PAUSED` ticket stops both the first-response and resolution clocks. A policy can opt a metric out:
+
+```json
+{ "pauseBehavior": { "FIRST_RESPONSE": "CONTINUE", "RESOLUTION": "PAUSE" } }
+```
+
+Metrics left out default to `PAUSE`, so existing policies keep their behavior and digest. A `FIRST_RESPONSE` event is accepted while a ticket is paused.
+
 ### HTTP API Endpoints
 
 - `GET /health` & `GET /api/v1/health`
@@ -45,7 +59,7 @@ const result = evaluateSla(
 - `POST /api/v1/sla/evaluate`
 - `POST /api/v1/sla/batch`
 - `POST /api/v1/sla/diff`
-- `GET /docs` (Swagger UI)
+- `GET /docs` (Swagger UI, with request and response schemas generated from the Zod definitions)
 
 ### Docker
 

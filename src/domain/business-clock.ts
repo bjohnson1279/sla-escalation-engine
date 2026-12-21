@@ -239,6 +239,41 @@ export class BusinessClock {
     };
   }
 
+  /**
+   * Project the UTC instant at which `businessMinutes` of business time will have
+   * elapsed starting from `startUtc`, assuming the clock runs uninterrupted.
+   * Searches progressively larger horizons (up to `maxHorizonDays`) and returns
+   * null when the calendar has no business time inside that horizon.
+   */
+  public static addBusinessMinutes(
+    startUtc: string,
+    businessMinutes: number,
+    calendar: BusinessCalendar,
+    maxHorizonDays = 400,
+  ): string | null {
+    const start = parseUtcIsoTimestamp(startUtc);
+    const normalizedStart = formatUtcIso(start);
+    if (businessMinutes <= 0) {
+      return normalizedStart;
+    }
+
+    for (const horizonDays of [7, 45, maxHorizonDays]) {
+      const days = Math.min(horizonDays, maxHorizonDays);
+      const found = BusinessClock.findThresholdTriggerUtc(
+        [{ startUtc: normalizedStart, endUtc: formatUtcIso(start.plus({ days })) }],
+        businessMinutes,
+        calendar,
+      );
+      if (found !== null) {
+        return found;
+      }
+      if (days >= maxHorizonDays) {
+        break;
+      }
+    }
+    return null;
+  }
+
   public static findThresholdTriggerUtc(
     activeIntervals: ActiveInterval[],
     thresholdBusinessMinutes: number,
