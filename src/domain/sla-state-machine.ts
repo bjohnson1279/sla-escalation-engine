@@ -107,7 +107,7 @@ export class SlaStateMachine {
         }
 
         case 'FIRST_RESPONSE': {
-          if (state !== 'OPEN') {
+          if (state !== 'OPEN' && state !== 'PAUSED') {
             throw new InvalidStateTransitionError(
               `Cannot apply FIRST_RESPONSE when ticket is in state "${state}".`,
               { currentState: state, eventKey: event.eventKey },

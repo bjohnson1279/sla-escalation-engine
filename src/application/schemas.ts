@@ -53,6 +53,13 @@ export const SlaPolicyConfigSchema = z.object({
   description: z.string().optional(),
   calendar: BusinessCalendarSchema,
   pauseReasons: z.array(z.string().min(1)).default([]),
+  pauseBehavior: z
+    .object({
+      FIRST_RESPONSE: z.enum(['PAUSE', 'CONTINUE']).optional(),
+      RESOLUTION: z.enum(['PAUSE', 'CONTINUE']).optional(),
+    })
+    .strict()
+    .optional(),
   milestones: z.array(SlaMilestoneSchema).min(1),
 });
 

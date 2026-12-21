@@ -24,6 +24,13 @@ export type SlaMetric = 'FIRST_RESPONSE' | 'RESOLUTION';
 
 export type MilestoneSeverity = 'WARNING' | 'BREACH';
 
+/**
+ * How a metric's clock behaves while the ticket is PAUSED.
+ * - PAUSE: paused time is excluded from the metric (default).
+ * - CONTINUE: the metric keeps accruing business minutes during pauses.
+ */
+export type PauseBehavior = 'PAUSE' | 'CONTINUE';
+
 export interface SlaMilestone {
   id: string;
   name: string;
@@ -48,6 +55,11 @@ export interface SlaPolicyConfig {
    * If empty, any non-empty pause reason string is permitted.
    */
   pauseReasons: string[];
+  /**
+   * Optional per-metric pause behavior. Metrics not listed default to "PAUSE",
+   * so omitting this field keeps the original behavior (and policy digest).
+   */
+  pauseBehavior?: Partial<Record<SlaMetric, PauseBehavior>>;
   milestones: SlaMilestone[];
 }
 
@@ -119,6 +131,35 @@ export interface TriggeredMilestone {
   notifyTarget?: string;
 }
 
+export interface MetricClockState {
+  metric: SlaMetric;
+  /** True while the metric is still accruing business minutes at asOfUtc. */
+  running: boolean;
+  /** True once the metric has been satisfied or stopped (first response given, or ticket resolved). */
+  stopped: boolean;
+  pauseBehavior: PauseBehavior;
+  elapsedBusinessMinutes: number;
+}
+
+export interface MilestoneProjection {
+  milestoneId: string;
+  name: string;
+  metric: SlaMetric;
+  severity: MilestoneSeverity;
+  escalationTier: number;
+  thresholdBusinessMinutes: number;
+  /** Business minutes left on the metric's clock before this milestone triggers. */
+  remainingBusinessMinutes: number;
+  /** True when the metric's clock is accruing at asOfUtc. */
+  clockRunning: boolean;
+  /**
+   * Projected UTC trigger time assuming no further events. Null when the clock is
+   * not running (e.g. paused) or no business time exists within the projection horizon.
+   */
+  dueAtUtc: string | null;
+  notifyTarget?: string;
+}
+
 export interface SlaEvaluationInput {
   ticketId: string;
   /** Explicit UTC ISO-8601 evaluation timestamp. */
@@ -147,6 +188,12 @@ export interface SlaEvaluation {
   highestEscalationTier: number;
   breachedMilestoneIds: string[];
   warningMilestoneIds: string[];
+  /** Clock state per metric at asOfUtc. */
+  metricClocks: MetricClockState[];
+  /** Untriggered milestones on metrics that have not stopped, ordered by due time then threshold. */
+  pendingMilestones: MilestoneProjection[];
+  /** The earliest projected milestone with a running clock, or null if nothing is due. */
+  nextMilestone: MilestoneProjection | null;
   auditTrace: AuditEntry[];
 }
 

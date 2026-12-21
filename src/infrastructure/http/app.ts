@@ -1,7 +1,8 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
-import { ZodError } from 'zod';
+import { ZodError, type ZodTypeAny } from 'zod';
+import { zodToJsonSchema } from 'zod-to-json-schema';
 import { DiffSlaPoliciesUseCase } from '../../application/diff-sla-policies.use-case.js';
 import { EvaluateBatchSlaUseCase } from '../../application/evaluate-batch-sla.use-case.js';
 import { EvaluateSlaUseCase } from '../../application/evaluate-sla.use-case.js';
@@ -10,6 +11,14 @@ import {
   EvaluateBatchSlaRequestSchema,
   EvaluateSlaRequestSchema,
 } from '../../application/schemas.js';
+import {
+  EvaluateBatchSlaResponseSchema,
+  HealthResponseSchema,
+  ListPoliciesResponseSchema,
+  ProblemDetailsSchema,
+  SlaEvaluationSchema,
+  SlaPolicyDiffSummarySchema,
+} from '../../application/response-schemas.js';
 import { DEFAULT_POLICIES } from '../../domain/default-policies.js';
 import { DomainError } from '../../domain/errors.js';
 import { EscalationEngine } from '../../domain/escalation-engine.js';
@@ -37,6 +46,27 @@ function sendProblem(
   return reply.code(problem.status).header('content-type', 'application/problem+json').send(problem);
 }
 
+/**
+ * Convert a Zod schema to an inline JSON Schema (draft-07 shape, valid in OpenAPI 3.1)
+ * for documentation. Request validation still runs through Zod in each handler so
+ * error responses keep their RFC 7807 shape.
+ */
+function jsonSchema(schema: ZodTypeAny): Record<string, unknown> {
+  const { $schema: _ignored, ...rest } = zodToJsonSchema(schema, {
+    target: 'jsonSchema7',
+    $refStrategy: 'none',
+    effectStrategy: 'input',
+  }) as Record<string, unknown>;
+  return rest;
+}
+
+const problemSchema = jsonSchema(ProblemDetailsSchema);
+const problemResponses = {
+  400: { description: 'Validation error (RFC 7807)', ...problemSchema },
+  404: { description: 'Policy not found (RFC 7807)', ...problemSchema },
+  422: { description: 'Domain invariant or state transition error (RFC 7807)', ...problemSchema },
+};
+
 export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyInstance> {
   const policies = options.policies ?? DEFAULT_POLICIES;
   const evaluateUseCase = new EvaluateSlaUseCase(policies);
@@ -46,6 +76,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   const app = Fastify({
     logger: options.logger ?? false,
   });
+
+  // Schemas on routes are for OpenAPI documentation only: Zod validates requests in the
+  // handlers, and responses are serialized as-is so no fields are silently stripped.
+  app.setValidatorCompiler(() => () => true);
+  app.setSerializerCompiler(() => (data) => JSON.stringify(data));
 
   await app.register(swagger, {
     openapi: {
@@ -124,6 +159,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       schema: {
         tags: ['System'],
         summary: 'Root health check endpoint',
+        response: { 200: { description: 'Service is healthy', ...jsonSchema(HealthResponseSchema) } },
       },
     },
     async () => healthPayload(),
@@ -137,6 +173,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           schema: {
             tags: ['System'],
             summary: 'API v1 health check endpoint',
+            response: {
+              200: { description: 'Service is healthy', ...jsonSchema(HealthResponseSchema) },
+            },
           },
         },
         async () => healthPayload(),
@@ -148,6 +187,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           schema: {
             tags: ['System'],
             summary: 'List built-in illustrative SLA policies with deterministic digests',
+            response: {
+              200: {
+                description: 'Available policies',
+                ...jsonSchema(ListPoliciesResponseSchema),
+              },
+            },
           },
         },
         async () => {
@@ -165,6 +210,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           schema: {
             tags: ['SLA'],
             summary: 'Evaluate a single ticket event stream against an SLA policy',
+            description:
+              'Returns elapsed business minutes, triggered milestones, per-metric clock state, and a projection of pending milestones (nextMilestone.dueAtUtc) so callers can schedule the next check.',
+            body: jsonSchema(EvaluateSlaRequestSchema),
+            response: {
+              200: { description: 'SLA evaluation', ...jsonSchema(SlaEvaluationSchema) },
+              ...problemResponses,
+            },
           },
         },
         async (request) => {
@@ -179,6 +231,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           schema: {
             tags: ['SLA'],
             summary: 'Evaluate a batch of tickets with isolated per-ticket validation and domain errors',
+            body: jsonSchema(EvaluateBatchSlaRequestSchema),
+            response: {
+              200: {
+                description: 'Per-ticket results',
+                ...jsonSchema(EvaluateBatchSlaResponseSchema),
+              },
+              ...problemResponses,
+            },
           },
         },
         async (request) => {
@@ -193,6 +253,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           schema: {
             tags: ['SLA'],
             summary: 'Replay historical tickets against baseline and candidate SLA policies',
+            body: jsonSchema(DiffSlaPoliciesRequestSchema),
+            response: {
+              200: { description: 'Policy diff summary', ...jsonSchema(SlaPolicyDiffSummarySchema) },
+              ...problemResponses,
+            },
           },
         },
         async (request) => {
