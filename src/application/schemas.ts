@@ -77,7 +77,7 @@ export const TicketEventSchema = z.object({
   timestamp: ExplicitUtcIsoTimestampSchema,
   actor: z.string().min(1).optional(),
   reason: z.string().min(1).optional(),
-  metadata: z.record(z.union([z.string(), z.number(), z.boolean()])).optional(),
+  metadata: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional(),
 });
 
 export const SlaEvaluationInputSchema = z.object({
