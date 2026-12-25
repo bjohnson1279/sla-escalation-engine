@@ -2,8 +2,15 @@ import { ZodError } from 'zod';
 import { DEFAULT_POLICIES } from '../domain/default-policies.js';
 import { DomainError } from '../domain/errors.js';
 import { EscalationEngine } from '../domain/escalation-engine.js';
-import type { SlaEvaluation, SlaPolicyConfig } from '../domain/types.js';
+import type { SlaEvaluation, SlaEvaluationInput, SlaPolicyConfig } from '../domain/types.js';
 import { EvaluateSlaUseCase } from './evaluate-sla.use-case.js';
+import {
+  assertTicketCount,
+  assertTicketSpan,
+  assertTotalTicketDays,
+  ticketSpanDays,
+  type RequestLimits,
+} from './request-limits.js';
 import { SlaEvaluationInputSchema } from './schemas.js';
 
 export interface BatchTicketSuccess {
@@ -46,14 +53,19 @@ export interface EvaluateBatchSlaCommand {
 export class EvaluateBatchSlaUseCase {
   private readonly singleUseCase: EvaluateSlaUseCase;
 
-  constructor(policies: readonly SlaPolicyConfig[] = DEFAULT_POLICIES) {
-    this.singleUseCase = new EvaluateSlaUseCase(policies);
+  constructor(
+    policies: readonly SlaPolicyConfig[] = DEFAULT_POLICIES,
+    private readonly limits?: RequestLimits,
+  ) {
+    this.singleUseCase = new EvaluateSlaUseCase(policies, limits);
   }
 
   public execute(command: EvaluateBatchSlaCommand): EvaluateBatchSlaResult {
     const policy = this.singleUseCase.resolvePolicy(command.policyId, command.policy);
-    EscalationEngine.validatePolicy(policy);
-    const policyDigest = EscalationEngine.computePolicyDigest(policy);
+    const prepared = EscalationEngine.preparePolicy(policy);
+    if (this.limits) {
+      this.assertWithinLimits(command.tickets, this.limits);
+    }
 
     const results: BatchTicketResult[] = [];
     let succeeded = 0;
@@ -71,7 +83,10 @@ export class EvaluateBatchSlaUseCase {
 
       try {
         const parsed = SlaEvaluationInputSchema.parse(rawTicket);
-        const evaluation = EscalationEngine.evaluate(parsed, policy);
+        if (this.limits) {
+          assertTicketSpan(parsed, this.limits);
+        }
+        const evaluation = EscalationEngine.evaluatePrepared(parsed, prepared);
         results.push({
           index,
           ticketId: parsed.ticketId,
@@ -119,7 +134,7 @@ export class EvaluateBatchSlaUseCase {
 
     return {
       policyId: policy.id,
-      policyDigest,
+      policyDigest: prepared.digest,
       summary: {
         total: command.tickets.length,
         succeeded,
@@ -127,5 +142,18 @@ export class EvaluateBatchSlaUseCase {
       },
       results,
     };
+  }
+
+  /** Limits on the whole request. A single over-long ticket only fails on its own result. */
+  private assertWithinLimits(tickets: readonly unknown[], limits: RequestLimits): void {
+    assertTicketCount(tickets.length, limits);
+    const evaluable: SlaEvaluationInput[] = [];
+    for (const ticket of tickets) {
+      const parsed = SlaEvaluationInputSchema.safeParse(ticket);
+      if (parsed.success && ticketSpanDays(parsed.data) <= limits.maxTicketSpanDays) {
+        evaluable.push(parsed.data);
+      }
+    }
+    assertTotalTicketDays(evaluable, limits);
   }
 }

@@ -3,6 +3,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { DiffSlaPoliciesUseCase } from '../../application/diff-sla-policies.use-case.js';
 import { EvaluateSlaUseCase } from '../../application/evaluate-sla.use-case.js';
+import { DEFAULT_REQUEST_LIMITS } from '../../application/request-limits.js';
 import {
   SlaEvaluationInputSchema,
   SlaPolicyConfigSchema,
@@ -12,8 +13,8 @@ import { EscalationEngine } from '../../domain/escalation-engine.js';
 import type { SlaPolicyConfig } from '../../domain/types.js';
 
 export function createMcpServer(policies: readonly SlaPolicyConfig[] = DEFAULT_POLICIES): McpServer {
-  const evaluateUseCase = new EvaluateSlaUseCase(policies);
-  const diffUseCase = new DiffSlaPoliciesUseCase(policies);
+  const evaluateUseCase = new EvaluateSlaUseCase(policies, DEFAULT_REQUEST_LIMITS);
+  const diffUseCase = new DiffSlaPoliciesUseCase(policies, DEFAULT_REQUEST_LIMITS);
 
   const server = new McpServer({
     name: 'sla-escalation-engine',

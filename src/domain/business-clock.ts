@@ -1,6 +1,7 @@
 import { DateTime } from 'luxon';
+import { CompiledCalendar } from './compiled-calendar.js';
 import { InvalidCalendarError } from './errors.js';
-import { createHolidayLookup, validateHolidayRules } from './holiday-rules.js';
+import { validateHolidayRules } from './holiday-rules.js';
 import { formatUtcIso, parseUtcIsoTimestamp } from './timestamps.js';
 import type { ActiveInterval, BusinessCalendar, TimeWindow, Weekday } from './types.js';
 
@@ -18,16 +19,6 @@ export interface BusinessMinutesCalculation {
   holidayDatesSkipped: string[];
   segments: BusinessSegment[];
 }
-
-const LUXON_WEEKDAY_MAP: Record<number, Weekday> = {
-  1: 'MON',
-  2: 'TUE',
-  3: 'WED',
-  4: 'THU',
-  5: 'FRI',
-  6: 'SAT',
-  7: 'SUN',
-};
 
 const TIME_HH_MM_REGEX = /^([01]\d|2[0-4]):([0-5]\d)$/;
 const LOCAL_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
@@ -52,7 +43,7 @@ function parseTimeToMinutes(raw: string, fieldName: string): number {
 }
 
 function roundMinutes(value: number): number {
-  return Number(value.toFixed(6));
+  return Number.isInteger(value) ? value : Math.round(value * 1e6) / 1e6;
 }
 
 function validateWindows(windows: readonly TimeWindow[], label: string): void {
@@ -78,39 +69,16 @@ function validateWindows(windows: readonly TimeWindow[], label: string): void {
   }
 }
 
-function buildWindowBounds(
-  dayStartLocal: DateTime,
-  window: TimeWindow,
-): { startMs: number; endMs: number } {
-  const startTotal = parseTimeToMinutes(window.start, 'window.start');
-  const endTotal = parseTimeToMinutes(window.end, 'window.end');
+function compile(calendar: BusinessCalendar | CompiledCalendar): CompiledCalendar {
+  if (calendar instanceof CompiledCalendar) {
+    return calendar;
+  }
+  BusinessClock.validateCalendar(calendar);
+  return new CompiledCalendar(calendar);
+}
 
-  const startHour = Math.floor(startTotal / 60);
-  const startMin = startTotal % 60;
-  const endHour = Math.floor(endTotal / 60);
-  const endMin = endTotal % 60;
-
-  const winStart = dayStartLocal.set({
-    hour: startHour,
-    minute: startMin,
-    second: 0,
-    millisecond: 0,
-  });
-
-  const winEnd =
-    endHour === 24
-      ? dayStartLocal.plus({ days: 1 }).startOf('day')
-      : dayStartLocal.set({
-          hour: endHour,
-          minute: endMin,
-          second: 0,
-          millisecond: 0,
-        });
-
-  return {
-    startMs: winStart.toMillis(),
-    endMs: winEnd.toMillis(),
-  };
+function utcIsoFromMs(ms: number): string {
+  return formatUtcIso(DateTime.fromMillis(ms, { zone: 'utc' }));
 }
 
 export class BusinessClock {
@@ -186,107 +154,87 @@ export class BusinessClock {
     }
   }
 
+  /** Validate a calendar and prepare it for repeated use within one operation. */
+  public static compileCalendar(calendar: BusinessCalendar): CompiledCalendar {
+    return compile(calendar);
+  }
+
   public static calculateBusinessMinutes(
     startUtc: DateTime,
     endUtc: DateTime,
-    calendar: BusinessCalendar,
+    calendar: BusinessCalendar | CompiledCalendar,
   ): BusinessMinutesCalculation {
-    BusinessClock.validateCalendar(calendar);
-
-    const startMs = startUtc.toUTC().toMillis();
-    const endMs = endUtc.toUTC().toMillis();
-
-    if (endMs <= startMs) {
-      return {
-        businessMinutes: 0,
-        rolledOverFromAfterHours: false,
-        effectiveStartUtc: null,
-        holidayDatesSkipped: [],
-        segments: [],
-      };
-    }
-
-    const excludedDates = new Set<string>([
-      ...calendar.holidays,
-      ...(calendar.blackoutDates ?? []),
-    ]);
-
-    const isRuleHoliday = createHolidayLookup(calendar.holidayRules ?? []);
-    const specialHours = new Map((calendar.specialHours ?? []).map((s) => [s.date, s.windows]));
-
-    const startLocal = startUtc.setZone(calendar.timezone);
-    const endLocal = endUtc.setZone(calendar.timezone);
-
-    let dayCursor = startLocal.startOf('day');
-    const lastDay = endLocal.startOf('day');
-
+    const compiled = compile(calendar);
+    const startMs = startUtc.toMillis();
+    const endMs = endUtc.toMillis();
     const segments: BusinessSegment[] = [];
     const holidayDatesSkipped: string[] = [];
 
-    while (dayCursor <= lastDay) {
-      const dateLocal = dayCursor.toFormat('yyyy-MM-dd');
-      const nextDayStart = dayCursor.plus({ days: 1 }).startOf('day');
-      const dayOverlapStart = Math.max(dayCursor.toMillis(), startMs);
-      const dayOverlapEnd = Math.min(nextDayStart.toMillis(), endMs);
-
-      if (dayOverlapEnd > dayOverlapStart) {
-        const specialWindows = specialHours.get(dateLocal);
-        if (excludedDates.has(dateLocal) || (!specialWindows && isRuleHoliday(dateLocal))) {
-          holidayDatesSkipped.push(dateLocal);
-        } else {
-          const weekday = LUXON_WEEKDAY_MAP[dayCursor.weekday];
-          const windows =
-            specialWindows ?? (weekday ? (calendar.weeklyWindows[weekday] ?? []) : []);
-          const sortedWindows = [...windows].sort(
-            (a, b) => parseTimeToMinutes(a.start, 'start') - parseTimeToMinutes(b.start, 'start'),
-          );
-
-          for (const win of sortedWindows) {
-            const { startMs: winStartMs, endMs: winEndMs } = buildWindowBounds(dayCursor, win);
-            const segStartMs = Math.max(winStartMs, startMs);
-            const segEndMs = Math.min(winEndMs, endMs);
-
-            if (segEndMs > segStartMs) {
-              const minutes = roundMinutes((segEndMs - segStartMs) / 60_000);
-              segments.push({
-                dateLocal,
-                startUtc: formatUtcIso(DateTime.fromMillis(segStartMs, { zone: 'utc' })),
-                endUtc: formatUtcIso(DateTime.fromMillis(segEndMs, { zone: 'utc' })),
-                minutes,
-              });
-            }
-          }
+    for (const day of compiled.daysBetween(startMs, endMs)) {
+      if (day.closed) {
+        holidayDatesSkipped.push(day.dateLocal);
+      }
+      for (const window of day.windows) {
+        const segStartMs = Math.max(window.startMs, startMs);
+        const segEndMs = Math.min(window.endMs, endMs);
+        if (segEndMs > segStartMs) {
+          segments.push({
+            dateLocal: day.dateLocal,
+            startUtc: utcIsoFromMs(segStartMs),
+            endUtc: utcIsoFromMs(segEndMs),
+            minutes: roundMinutes((segEndMs - segStartMs) / 60_000),
+          });
         }
       }
-
-      dayCursor = nextDayStart;
     }
 
-    const totalMinutes = roundMinutes(segments.reduce((sum, seg) => sum + seg.minutes, 0));
-    const effectiveStartUtc = segments[0]?.startUtc ?? null;
-    const rolledOverFromAfterHours =
-      effectiveStartUtc !== null &&
-      DateTime.fromISO(effectiveStartUtc, { zone: 'utc' }).toMillis() > startMs;
-
+    const summary = BusinessClock.summarize(startMs, endMs, compiled);
     return {
-      businessMinutes: totalMinutes,
-      rolledOverFromAfterHours,
-      effectiveStartUtc,
+      businessMinutes: summary.businessMinutes,
+      rolledOverFromAfterHours:
+        summary.effectiveStartMs !== null && summary.effectiveStartMs > startMs,
+      effectiveStartUtc: segments[0]?.startUtc ?? null,
       holidayDatesSkipped,
       segments,
     };
   }
 
+  /** Totals for an interval without building a segment list. */
+  public static summarize(
+    startMs: number,
+    endMs: number,
+    calendar: CompiledCalendar,
+  ): { businessMinutes: number; effectiveStartMs: number | null; holidayDatesSkipped: string[] } {
+    let businessMinutes = 0;
+    let effectiveStartMs: number | null = null;
+    const holidayDatesSkipped: string[] = [];
+
+    for (const day of calendar.daysBetween(startMs, endMs)) {
+      if (day.closed) {
+        holidayDatesSkipped.push(day.dateLocal);
+      }
+      for (const window of day.windows) {
+        const segStartMs = Math.max(window.startMs, startMs);
+        const segEndMs = Math.min(window.endMs, endMs);
+        if (segEndMs > segStartMs) {
+          effectiveStartMs ??= segStartMs;
+          businessMinutes += roundMinutes((segEndMs - segStartMs) / 60_000);
+        }
+      }
+    }
+
+    return { businessMinutes: roundMinutes(businessMinutes), effectiveStartMs, holidayDatesSkipped };
+  }
+
   /**
    * Project the UTC instant at which `businessMinutes` of business time will have
    * elapsed starting from `startUtc`, assuming the clock runs uninterrupted.
-   * Searches progressively larger horizons (up to `maxHorizonDays`) and returns
-   * null when the calendar has no business time inside that horizon.
+   * Returns null when the calendar has too little business time within `maxHorizonDays`.
    */
   public static addBusinessMinutes(
     startUtc: string,
     businessMinutes: number,
-    calendar: BusinessCalendar,
+    calendar: BusinessCalendar | CompiledCalendar,
     maxHorizonDays = 400,
   ): string | null {
     const start = parseUtcIsoTimestamp(startUtc);
@@ -294,53 +242,72 @@ export class BusinessClock {
     if (businessMinutes <= 0) {
       return normalizedStart;
     }
-
-    for (const horizonDays of [7, 45, maxHorizonDays]) {
-      const days = Math.min(horizonDays, maxHorizonDays);
-      const found = BusinessClock.findThresholdTriggerUtc(
-        [{ startUtc: normalizedStart, endUtc: formatUtcIso(start.plus({ days })) }],
-        businessMinutes,
-        calendar,
-      );
-      if (found !== null) {
-        return found;
-      }
-      if (days >= maxHorizonDays) {
-        break;
-      }
-    }
-    return null;
+    return BusinessClock.findThresholdTriggerUtc(
+      [{ startUtc: normalizedStart, endUtc: formatUtcIso(start.plus({ days: maxHorizonDays })) }],
+      businessMinutes,
+      calendar,
+    );
   }
 
   public static findThresholdTriggerUtc(
     activeIntervals: ActiveInterval[],
     thresholdBusinessMinutes: number,
-    calendar: BusinessCalendar,
+    calendar: BusinessCalendar | CompiledCalendar,
   ): string | null {
-    BusinessClock.validateCalendar(calendar);
+    return BusinessClock.findThresholdTriggersUtc(
+      activeIntervals,
+      [thresholdBusinessMinutes],
+      calendar,
+    )[0]!;
+  }
 
-    if (thresholdBusinessMinutes <= 0) {
-      return activeIntervals[0]?.startUtc ?? null;
+  /**
+   * Find when each threshold is reached, walking the intervals once.
+   * `ascendingThresholds` must be sorted; results are in the same order.
+   */
+  public static findThresholdTriggersUtc(
+    activeIntervals: ActiveInterval[],
+    ascendingThresholds: readonly number[],
+    calendar: BusinessCalendar | CompiledCalendar,
+  ): (string | null)[] {
+    const compiled = compile(calendar);
+    const triggers: (string | null)[] = ascendingThresholds.map(() => null);
+    let next = 0;
+    while (next < ascendingThresholds.length && ascendingThresholds[next]! <= 0) {
+      triggers[next++] = activeIntervals[0]?.startUtc ?? null;
     }
 
     let accumulated = 0;
-
     for (const interval of activeIntervals) {
-      const startDt = parseUtcIsoTimestamp(interval.startUtc);
-      const endDt = parseUtcIsoTimestamp(interval.endUtc);
-      const calc = BusinessClock.calculateBusinessMinutes(startDt, endDt, calendar);
+      if (next >= ascendingThresholds.length) {
+        break;
+      }
+      const startMs = parseUtcIsoTimestamp(interval.startUtc).toMillis();
+      const endMs = parseUtcIsoTimestamp(interval.endUtc).toMillis();
 
-      for (const seg of calc.segments) {
-        if (accumulated + seg.minutes >= thresholdBusinessMinutes - 1e-9) {
-          const remaining = Math.max(0, thresholdBusinessMinutes - accumulated);
-          const segStartMs = DateTime.fromISO(seg.startUtc, { zone: 'utc' }).toMillis();
-          const triggerMs = segStartMs + Math.round(remaining * 60_000);
-          return formatUtcIso(DateTime.fromMillis(triggerMs, { zone: 'utc' }));
+      for (const day of compiled.daysBetween(startMs, endMs)) {
+        for (const window of day.windows) {
+          const segStartMs = Math.max(window.startMs, startMs);
+          const segEndMs = Math.min(window.endMs, endMs);
+          if (segEndMs <= segStartMs) {
+            continue;
+          }
+          const minutes = roundMinutes((segEndMs - segStartMs) / 60_000);
+          while (
+            next < ascendingThresholds.length &&
+            accumulated + minutes >= ascendingThresholds[next]! - 1e-9
+          ) {
+            const remaining = Math.max(0, ascendingThresholds[next]! - accumulated);
+            triggers[next++] = utcIsoFromMs(segStartMs + Math.round(remaining * 60_000));
+          }
+          accumulated = roundMinutes(accumulated + minutes);
         }
-        accumulated = roundMinutes(accumulated + seg.minutes);
+        if (next >= ascendingThresholds.length) {
+          break;
+        }
       }
     }
 
-    return null;
+    return triggers;
   }
 }

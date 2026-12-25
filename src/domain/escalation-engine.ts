@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { DateTime } from 'luxon';
 import { BusinessClock } from './business-clock.js';
+import type { CompiledCalendar } from './compiled-calendar.js';
 import { InvalidPolicyError } from './errors.js';
 import { SlaStateMachine } from './sla-state-machine.js';
 import { formatUtcIso, parseUtcIsoTimestamp } from './timestamps.js';
@@ -13,6 +14,7 @@ import type {
   PauseInterval,
   SlaEvaluation,
   SlaEvaluationInput,
+  SlaMetric,
   SlaPolicyConfig,
   SlaPolicyDiffSummary,
   SlaStatus,
@@ -42,7 +44,7 @@ function sha256Hex(payload: unknown): string {
 }
 
 function roundMinutes(value: number): number {
-  return Number(value.toFixed(6));
+  return Number.isInteger(value) ? value : Math.round(value * 1e6) / 1e6;
 }
 
 function clampActiveIntervals(
@@ -95,7 +97,17 @@ function mergeIntervals(intervals: ActiveInterval[]): ActiveInterval[] {
   }));
 }
 
+/** How far ahead pending milestones are projected before giving up. */
+const PROJECTION_HORIZON_DAYS = 400;
+
 const PAUSE_BEHAVIORS: readonly PauseBehavior[] = ['PAUSE', 'CONTINUE'];
+
+/** A validated policy with its digest and calendar lookups, reused across the tickets of one call. */
+export interface PreparedPolicy {
+  readonly policy: SlaPolicyConfig;
+  readonly digest: string;
+  readonly calendar: CompiledCalendar;
+}
 
 export class EscalationEngine {
   public static validatePolicy(policy: SlaPolicyConfig): void {
@@ -176,10 +188,27 @@ export class EscalationEngine {
     });
   }
 
-  public static evaluate(input: SlaEvaluationInput, policy: SlaPolicyConfig): SlaEvaluation {
+  /**
+   * Validate a policy and precompute what every ticket needs. Keep the result only for
+   * the duration of one call: it does not see later changes to the policy object.
+   */
+  public static preparePolicy(policy: SlaPolicyConfig): PreparedPolicy {
     EscalationEngine.validatePolicy(policy);
+    return {
+      policy,
+      digest: EscalationEngine.computePolicyDigest(policy),
+      calendar: BusinessClock.compileCalendar(policy.calendar),
+    };
+  }
 
-    const policyDigest = EscalationEngine.computePolicyDigest(policy);
+  public static evaluate(input: SlaEvaluationInput, policy: SlaPolicyConfig): SlaEvaluation {
+    return EscalationEngine.evaluatePrepared(input, EscalationEngine.preparePolicy(policy));
+  }
+
+  public static evaluatePrepared(
+    input: SlaEvaluationInput,
+    { policy, digest: policyDigest, calendar }: PreparedPolicy,
+  ): SlaEvaluation {
     const replay = SlaStateMachine.replay(input, policy);
     const evaluationId = EscalationEngine.computeEvaluationId(input, policyDigest);
 
@@ -207,18 +236,21 @@ export class EscalationEngine {
     for (const interval of resolutionIntervals) {
       const startDt = parseUtcIsoTimestamp(interval.startUtc);
       const endDt = parseUtcIsoTimestamp(interval.endUtc);
-      const calc = BusinessClock.calculateBusinessMinutes(startDt, endDt, policy.calendar);
+      const calc = BusinessClock.summarize(startDt.toMillis(), endDt.toMillis(), calendar);
 
       if (!firstIntervalChecked) {
         firstIntervalChecked = true;
-        if (calc.rolledOverFromAfterHours && calc.effectiveStartUtc) {
+        if (calc.effectiveStartMs !== null && calc.effectiveStartMs > startDt.toMillis()) {
+          const effectiveStartUtc = formatUtcIso(
+            DateTime.fromMillis(calc.effectiveStartMs, { zone: 'utc' }),
+          );
           rawAudit.push({
             type: 'BUSINESS_WINDOW_ROLLOVER',
-            timestampUtc: calc.effectiveStartUtc,
-            message: `Ticket opened outside business hours (${replay.openedAtUtc}); SLA clock rolled over to ${calc.effectiveStartUtc}.`,
+            timestampUtc: effectiveStartUtc,
+            message: `Ticket opened outside business hours (${replay.openedAtUtc}); SLA clock rolled over to ${effectiveStartUtc}.`,
             details: {
               openedAtUtc: replay.openedAtUtc,
-              effectiveStartUtc: calc.effectiveStartUtc,
+              effectiveStartUtc,
               timezone: policy.calendar.timezone,
             },
           });
@@ -239,7 +271,7 @@ export class EscalationEngine {
     for (const pause of replay.pauseIntervals) {
       const startDt = parseUtcIsoTimestamp(pause.startUtc);
       const endDt = parseUtcIsoTimestamp(pause.endUtc);
-      const calc = BusinessClock.calculateBusinessMinutes(startDt, endDt, policy.calendar);
+      const calc = BusinessClock.summarize(startDt.toMillis(), endDt.toMillis(), calendar);
 
       for (const h of calc.holidayDatesSkipped) {
         skippedHolidays.add(h);
@@ -293,10 +325,10 @@ export class EscalationEngine {
 
     let firstResponseElapsed = 0;
     for (const interval of firstResponseActiveIntervals) {
-      const calc = BusinessClock.calculateBusinessMinutes(
-        parseUtcIsoTimestamp(interval.startUtc),
-        parseUtcIsoTimestamp(interval.endUtc),
-        policy.calendar,
+      const calc = BusinessClock.summarize(
+        parseUtcIsoTimestamp(interval.startUtc).toMillis(),
+        parseUtcIsoTimestamp(interval.endUtc).toMillis(),
+        calendar,
       );
       firstResponseElapsed = roundMinutes(firstResponseElapsed + calc.businessMinutes);
     }
@@ -332,6 +364,23 @@ export class EscalationEngine {
       return a.id.localeCompare(b.id);
     });
 
+    // sortedMilestones is ordered by threshold, so each metric's thresholds are ascending.
+    const findTriggers = (metric: SlaMetric, intervals: ActiveInterval[], elapsed: number) => {
+      const reached = sortedMilestones.filter(
+        (m) => m.metric === metric && elapsed >= m.thresholdBusinessMinutes,
+      );
+      const triggers = BusinessClock.findThresholdTriggersUtc(
+        intervals,
+        reached.map((m) => m.thresholdBusinessMinutes),
+        calendar,
+      );
+      return reached.map((m, i) => [m.id, triggers[i] ?? replay.evaluatedAtUtc] as const);
+    };
+    const triggeredAtById = new Map([
+      ...findTriggers('FIRST_RESPONSE', firstResponseActiveIntervals, firstResponseElapsed),
+      ...findTriggers('RESOLUTION', resolutionIntervals, resolutionElapsed),
+    ]);
+
     const triggeredMilestones: TriggeredMilestone[] = [];
     const breachedMilestoneIds: string[] = [];
     const warningMilestoneIds: string[] = [];
@@ -340,19 +389,9 @@ export class EscalationEngine {
     for (const milestone of sortedMilestones) {
       const elapsed =
         milestone.metric === 'FIRST_RESPONSE' ? firstResponseElapsed : resolutionElapsed;
-      const intervalsForMetric =
-        milestone.metric === 'FIRST_RESPONSE'
-          ? firstResponseActiveIntervals
-          : resolutionIntervals;
+      const triggeredAtUtc = triggeredAtById.get(milestone.id);
 
-      if (elapsed >= milestone.thresholdBusinessMinutes) {
-        const triggeredAtUtc =
-          BusinessClock.findThresholdTriggerUtc(
-            intervalsForMetric,
-            milestone.thresholdBusinessMinutes,
-            policy.calendar,
-          ) ?? replay.evaluatedAtUtc;
-
+      if (triggeredAtUtc !== undefined) {
         const triggered: TriggeredMilestone = {
           milestoneId: milestone.id,
           name: milestone.name,
@@ -417,6 +456,28 @@ export class EscalationEngine {
     const clockByMetric = new Map(metricClocks.map((c) => [c.metric, c]));
     const triggeredIds = new Set(triggeredMilestones.map((m) => m.milestoneId));
 
+    // Project every running metric's untriggered milestones in one forward walk.
+    const horizonUtc = formatUtcIso(
+      parseUtcIsoTimestamp(replay.evaluatedAtUtc).plus({ days: PROJECTION_HORIZON_DAYS }),
+    );
+    const dueAtById = new Map<string, string | null>();
+    for (const clock of metricClocks) {
+      if (!clock.running) {
+        continue;
+      }
+      const upcoming = sortedMilestones.filter(
+        (m) => m.metric === clock.metric && !triggeredIds.has(m.id),
+      );
+      const dueTimes = BusinessClock.findThresholdTriggersUtc(
+        [{ startUtc: replay.evaluatedAtUtc, endUtc: horizonUtc }],
+        upcoming.map((m) =>
+          roundMinutes(m.thresholdBusinessMinutes - clock.elapsedBusinessMinutes),
+        ),
+        calendar,
+      );
+      upcoming.forEach((m, i) => dueAtById.set(m.id, dueTimes[i]!));
+    }
+
     const pendingMilestones: MilestoneProjection[] = [];
     for (const milestone of sortedMilestones) {
       const clock = clockByMetric.get(milestone.metric);
@@ -426,13 +487,7 @@ export class EscalationEngine {
       const remainingBusinessMinutes = roundMinutes(
         Math.max(0, milestone.thresholdBusinessMinutes - clock.elapsedBusinessMinutes),
       );
-      const dueAtUtc = clock.running
-        ? BusinessClock.addBusinessMinutes(
-            replay.evaluatedAtUtc,
-            remainingBusinessMinutes,
-            policy.calendar,
-          )
-        : null;
+      const dueAtUtc = dueAtById.get(milestone.id) ?? null;
       pendingMilestones.push({
         milestoneId: milestone.id,
         name: milestone.name,
@@ -516,11 +571,8 @@ export class EscalationEngine {
     baselinePolicy: SlaPolicyConfig,
     candidatePolicy: SlaPolicyConfig,
   ): SlaPolicyDiffSummary {
-    EscalationEngine.validatePolicy(baselinePolicy);
-    EscalationEngine.validatePolicy(candidatePolicy);
-
-    const baselinePolicyDigest = EscalationEngine.computePolicyDigest(baselinePolicy);
-    const candidatePolicyDigest = EscalationEngine.computePolicyDigest(candidatePolicy);
+    const preparedBaseline = EscalationEngine.preparePolicy(baselinePolicy);
+    const preparedCandidate = EscalationEngine.preparePolicy(candidatePolicy);
 
     let baselineBreachCount = 0;
     let candidateBreachCount = 0;
@@ -528,8 +580,8 @@ export class EscalationEngine {
     const ticketDiffs: TicketPolicyDiff[] = [];
 
     for (const input of inputs) {
-      const baseline = EscalationEngine.evaluate(input, baselinePolicy);
-      const candidate = EscalationEngine.evaluate(input, candidatePolicy);
+      const baseline = EscalationEngine.evaluatePrepared(input, preparedBaseline);
+      const candidate = EscalationEngine.evaluatePrepared(input, preparedCandidate);
 
       const baselineBreached = baseline.breachedMilestoneIds.length > 0;
       const candidateBreached = candidate.breachedMilestoneIds.length > 0;
@@ -583,9 +635,9 @@ export class EscalationEngine {
 
     return {
       baselinePolicyId: baselinePolicy.id,
-      baselinePolicyDigest,
+      baselinePolicyDigest: preparedBaseline.digest,
       candidatePolicyId: candidatePolicy.id,
-      candidatePolicyDigest,
+      candidatePolicyDigest: preparedCandidate.digest,
       totalTickets: inputs.length,
       baselineBreachCount,
       candidateBreachCount,

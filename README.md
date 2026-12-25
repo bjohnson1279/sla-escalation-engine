@@ -79,6 +79,21 @@ List one-off closures in `holidays`, and yearly ones in `holidayRules` so a cale
 - `POST /api/v1/sla/diff`
 - `GET /docs` (Swagger UI, with request and response schemas generated from the Zod definitions)
 
+#### Request limits
+
+Evaluation is synchronous, so the API and MCP server cap the work in one request. Going over returns a 422 with code `REQUEST_LIMIT_EXCEEDED`; in a batch, a single over-long ticket fails only its own result.
+
+| Limit | Default |
+| --- | --- |
+| `maxTickets` per batch or diff | 1,000 |
+| `maxTicketSpanDays` from first event to `asOfUtc` | 3,660 |
+| `maxTotalTicketDays` over all tickets | 100,000 |
+| `maxMilestones` per inline policy | 100 |
+| `maxHolidayRules` per inline policy | 100 |
+| `maxWindowsPerDay` per inline policy | 24 |
+
+Override them with `buildApp({ limits: { maxTickets: 5000 } })`. Direct library calls are not limited.
+
 ### Docker
 
 ```bash
