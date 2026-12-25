@@ -13,7 +13,12 @@ import {
 } from '../../../src/domain/default-policies.js';
 import type { SlaPolicyConfig, TicketEvent } from '../../../src/domain/types.js';
 import { buildWorkerApi } from '../../../src/infrastructure/worker/api.js';
-import { loadConfig, loadPolicies } from '../../../src/infrastructure/worker/config.js';
+import {
+  findUnusedTargets,
+  loadConfig,
+  loadPolicies,
+  loadTargets,
+} from '../../../src/infrastructure/worker/config.js';
 import {
   DELIVERY_LEASE_MS,
   EscalationWorker,
@@ -69,17 +74,19 @@ function start(
   policies: readonly SlaPolicyConfig[] = [...DEFAULT_POLICIES, RESET_POLICY, PRIORITY_POLICY],
   reminders?: ReminderOptions,
   retentionMs?: number,
+  targets?: ReadonlyMap<string, WebhookSender>,
 ) {
   store = new WorkerStore(dbPath);
   registry = createMetricsRegistry();
   worker = new EscalationWorker({
     store,
-    onAttempt: registerWorkerMetrics(registry, store, () => now),
+    onAttempt: registerWorkerMetrics(registry, store, [null, ...(targets?.keys() ?? [])], () => now),
     engine: new EvaluateSlaUseCase(policies),
     logger: { info() {}, warn() {}, error() {} },
     maxLateMs: 24 * HOUR,
     ...(reminders && { reminders }),
     ...(retentionMs !== undefined && { retentionMs }),
+    ...(targets && { targets }),
     now: () => now,
     send: async (id, body) => {
       sent.push({ id, body: JSON.parse(body) });
@@ -302,6 +309,121 @@ describe('retries', () => {
     store.retryDelivery(failed[0]!.id, now);
     await worker.deliverDue();
     expect(statuses()).toEqual({ 'fr-warn-60': 'delivered' });
+  });
+});
+
+describe('webhook targets', () => {
+  const LEAD = 'support-tier-1-lead'; // notified by fr-warn-60, not by fr-breach-120
+  let toLead: { id: string; body: any }[];
+  let leadAnswer: () => Promise<SendResult>;
+
+  const restart = (withLead: boolean) => {
+    store.close();
+    const send: WebhookSender = async (id, body) => {
+      toLead.push({ id, body: JSON.parse(body) });
+      return leadAnswer();
+    };
+    start(DEFAULT_POLICIES, { everyMinutes: 30, limit: 1 }, undefined, new Map(withLead ? [[LEAD, send]] : []));
+  };
+
+  beforeEach(() => {
+    toLead = [];
+    leadAnswer = async () => ({ ok: true });
+    restart(true);
+  });
+
+  it('sends a target its own webhooks and reminders, and everything else to the default', async () => {
+    worker.ingest('T1', POLICY, [event('OPENED', OPENED_AT)]);
+    for (const at of [1, 1.5, 2]) {
+      await runAt(OPENED_AT + at * HOUR);
+      for (const target of worker.destinations()) {
+        await worker.deliverDue(target);
+      }
+    }
+    expect(toLead.map((s) => s.body.type)).toEqual(['sla.milestone.triggered', 'sla.milestone.reminder']);
+    expect(new Set(toLead.map((s) => s.body.data.milestone.notifyTarget))).toEqual(new Set([LEAD]));
+    expect(sentMilestones()).toEqual(['fr-breach-120']);
+
+    const metrics = await registry.metrics();
+    expect(metrics).toContain(`attempts_total{target="${LEAD}",outcome="delivered"} 2`);
+    expect(metrics).toContain('attempts_total{target="(default)",outcome="delivered"} 1');
+  });
+
+  it('sends milestones without a notify target to the default', async () => {
+    const milestones = STANDARD_US_BUSINESS_POLICY.milestones.map(({ notifyTarget: _, ...m }) => m);
+    store.close();
+    start([{ ...STANDARD_US_BUSINESS_POLICY, milestones }], undefined, undefined, new Map([[LEAD, async () => leadAnswer()]]));
+    worker.ingest('T1', POLICY, [event('OPENED', OPENED_AT)]);
+    await runAt(OPENED_AT + HOUR);
+    expect(sentMilestones()).toEqual(['fr-warn-60']);
+  });
+
+  it('keeps delivering to the others while one target hangs, with more waiting than fit a batch', async () => {
+    let release = () => {};
+    const released = new Promise<void>((resolve) => (release = resolve));
+    leadAnswer = async () => {
+      await released;
+      return { ok: true };
+    };
+    const tickets = Array.from({ length: 25 }, (_, i) => `T${i}`);
+    for (const ticketId of tickets) {
+      worker.ingest(ticketId, POLICY, [event('OPENED', OPENED_AT)]);
+    }
+    now = OPENED_AT + 2 * HOUR;
+    worker.checkDueTickets();
+    const hanging = worker.deliverDue(LEAD);
+    while (await worker.deliverDue());
+    expect(sent).toHaveLength(tickets.length);
+    release();
+    expect(await hanging).toBe(true);
+    while (await worker.deliverDue(LEAD));
+    expect(toLead).toHaveLength(tickets.length);
+  });
+
+  it('follows the current configuration when a webhook is retried after a restart', async () => {
+    leadAnswer = async () => ({ ok: false, error: 'HTTP 500' });
+    worker.ingest('T1', POLICY, [event('OPENED', OPENED_AT)]);
+    now = OPENED_AT + HOUR;
+    worker.checkDueTickets();
+    await worker.deliverDue(LEAD);
+    expect(toLead).toHaveLength(1);
+
+    restart(false);
+    await runAt(now + RETRY_DELAYS_MS[0]!);
+    expect(sent.map((s) => s.id)).toEqual([toLead[0]!.id]);
+    await expect(worker.deliverDue(LEAD)).rejects.toThrow(LEAD);
+  });
+
+  it('loads targets from a file, and never prints what is in a bad one', () => {
+    const file = join(dir, 'targets.json');
+    const load = (text: string) => {
+      writeFileSync(file, text);
+      return loadTargets(file);
+    };
+    const good = { url: 'https://example.com/lead', secret: SECRET };
+    expect(loadTargets(undefined).size).toBe(0);
+    expect([...load(JSON.stringify({ [LEAD]: good }))]).toEqual([[LEAD, good]]);
+
+    const problem = (text: string): string => {
+      try {
+        load(text);
+      } catch (err) {
+        return (err as Error).message;
+      }
+      throw new Error('expected a problem');
+    };
+    expect(problem(JSON.stringify({ [LEAD]: { url: 'ftp://x' } }))).toMatch(/lead\.url: [^]*lead\.secret: /);
+    expect(problem(JSON.stringify({ [LEAD]: { ...good, sercet: 'x' } }))).toContain('sercet');
+    for (const text of [`{"a": {"secret": ${SECRET}}}`, JSON.stringify({ a: { ...good, secret: `${SECRET}!` } })]) {
+      expect(problem(text)).toContain(file);
+      expect(problem(text)).not.toContain(SECRET);
+    }
+  });
+
+  it('finds targets that no milestone notifies', () => {
+    const p1 = STANDARD_US_BUSINESS_POLICY.milestones.map((m) => ({ ...m, notifyTarget: 'p1-lead' }));
+    const policies = [{ ...STANDARD_US_BUSINESS_POLICY, priorityMilestones: { P1: p1 } }];
+    expect(findUnusedTargets([LEAD, 'p1-lead', 'suport-lead'], policies)).toEqual(['suport-lead']);
   });
 });
 
@@ -671,14 +793,14 @@ describe('worker API', () => {
     expect(failing).toContain('sla_worker_ticket_errors 1');
     expect(failing).toContain('sla_worker_deliveries{status="pending"} 1');
     expect(failing).toContain('sla_worker_oldest_pending_delivery_age_seconds 3');
-    expect(failing).toContain('sla_worker_webhook_attempts_total{outcome="retry"} 1');
+    expect(failing).toContain('sla_worker_webhook_attempts_total{target="(default)",outcome="retry"} 1');
 
     respond = () => ({ ok: true });
     await runAt(now + 5_000);
     await app.inject({ url: '/api/v1/tickets/T1', headers: { authorization } });
     const recovered = await scrape();
     expect(recovered).toContain('sla_worker_deliveries{status="delivered"} 1');
-    expect(recovered).toContain('sla_worker_webhook_attempts_total{outcome="delivered"} 1');
+    expect(recovered).toContain('sla_worker_webhook_attempts_total{target="(default)",outcome="delivered"} 1');
     expect(recovered).toContain('route="/api/v1/tickets/:ticketId",status_code="200"');
     expect(recovered).not.toContain('T1');
   });

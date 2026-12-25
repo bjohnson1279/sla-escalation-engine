@@ -205,6 +205,21 @@ If a batch of events makes no sense for the ticket, for example `RESUMED` arrivi
 - An unsent webhook is canceled if a late event means its milestone no longer applies. One that was already sent is not retracted.
 - Milestones that triggered more than 24 hours before the worker first noticed them are recorded as `skipped`, so importing old tickets doesn't send a flood.
 
+**Targets** can each have their own receiver. Set `WORKER_TARGETS_FILE` to a JSON file keyed by `notifyTarget`:
+
+```json
+{
+  "support-tier-1-lead": { "url": "https://example.com/hooks/tier-1", "secret": "whsec_..." },
+  "support-director-escalation": { "url": "https://example.com/hooks/director", "secret": "whsec_..." }
+}
+```
+
+- Any other target, and a milestone without one, goes to `WEBHOOK_URL`. A webhook goes to one place, never both.
+- Each target needs its own `secret`, so that one receiver can't forge webhooks to another. The file holds secrets: keep it out of git.
+- A receiver that is slow or down doesn't delay the others.
+- The file is read at startup. Webhooks still waiting or being retried then go to the new URL.
+- The worker logs a warning at startup for a name that no policy uses, which is usually a typo.
+
 **Reminders** repeat an escalation that nobody has acknowledged. They have the type `sla.milestone.reminder` and add `data.reminder`, with the `escalationId` (the original `webhook-id`) and the `number` of the reminder.
 
 - One is sent every 60 business minutes, on the policy's calendar, so a 9-to-5 ticket stays quiet overnight. They stop after 5.
@@ -215,7 +230,8 @@ If a batch of events makes no sense for the ticket, for example `RESUMED` arrivi
 
 | Variable | Default | |
 | --- | --- | --- |
-| `WEBHOOK_URL`, `WEBHOOK_SECRET` | required | Where to send, and the signing secret (`whsec_` plus 24-64 base64-encoded bytes) |
+| `WEBHOOK_URL`, `WEBHOOK_SECRET` | required | Where to send by default, and the signing secret (`whsec_` plus 24-64 base64-encoded bytes) |
+| `WORKER_TARGETS_FILE` | none | JSON file of notify targets with their own URL and secret |
 | `WORKER_API_TOKEN` | required | Bearer token for the worker's API, at least 24 characters |
 | `WORKER_POLICIES_FILE` | built-in policies | JSON array of policies |
 | `WORKER_DB_PATH` | `./data/worker.db` | SQLite file; keep it on a local disk that persists |
@@ -249,7 +265,7 @@ Both report `http_request_duration_seconds` (labels `method`, `route` and `statu
 | `sla_worker_oldest_pending_delivery_age_seconds` | it keeps growing: the receiver is down |
 | `sla_worker_check_lag_seconds` | it stays above a few seconds: escalations are late |
 | `sla_worker_ticket_errors` | it is above 0: those tickets are not being checked, often because their policy was removed |
-| `sla_worker_webhook_attempts_total{outcome}` | the share of `retry` is high |
+| `sla_worker_webhook_attempts_total{target,outcome}` | the share of `retry` is high for a `target`; `(default)` is `WEBHOOK_URL` |
 
 ### Docker
 

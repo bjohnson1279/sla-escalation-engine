@@ -57,6 +57,8 @@ services:
       WORKER_RETENTION_DAYS: ${WORKER_RETENTION_DAYS:-}
       WORKER_REMINDER_LIMIT: ${WORKER_REMINDER_LIMIT:-}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
+      # A path inside the container, so mount the file too.
+      WORKER_TARGETS_FILE: ${WORKER_TARGETS_FILE:-}
     volumes:
       - worker-data:/app/data
     healthcheck:

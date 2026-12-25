@@ -51,7 +51,10 @@ export interface ReminderOptions {
 export interface EscalationWorkerOptions {
   store: WorkerStore;
   engine: EvaluateSlaUseCase;
+  /** Sends webhooks whose notify target has no sender of its own. */
   send: WebhookSender;
+  /** Senders for notify targets that have their own webhook URL. */
+  targets?: ReadonlyMap<string, WebhookSender>;
   logger: WorkerLogger;
   /** Milestones that triggered longer ago than this when first noticed are not sent. */
   maxLateMs: number;
@@ -61,7 +64,7 @@ export interface EscalationWorkerOptions {
   retentionMs?: number;
   now?: () => number;
   /** Called after each delivery attempt, for metrics. */
-  onAttempt?: (outcome: AttemptOutcome) => void;
+  onAttempt?: (outcome: AttemptOutcome, target: string | null) => void;
 }
 
 /**
@@ -70,9 +73,11 @@ export interface EscalationWorkerOptions {
  */
 export class EscalationWorker {
   private readonly now: () => number;
+  private readonly targets: ReadonlyMap<string, WebhookSender>;
 
   constructor(private readonly options: EscalationWorkerOptions) {
     this.now = options.now ?? Date.now;
+    this.targets = options.targets ?? new Map();
   }
 
   /**
@@ -161,15 +166,29 @@ export class EscalationWorker {
     return deleted === TICKET_BATCH;
   }
 
-  /** Send due webhooks. Returns true when more may be waiting. */
-  public async deliverDue(): Promise<boolean> {
-    const { store, send, logger, onAttempt, reminders } = this.options;
-    const claimed = store.claimDeliveries(this.now(), DELIVERY_LEASE_MS, DELIVERY_BATCH);
+  /** Where webhooks go: each notify target with its own sender, and null for all the others. */
+  public destinations(): (string | null)[] {
+    return [null, ...this.targets.keys()];
+  }
+
+  /**
+   * Send the due webhooks of one destination. Returns true when more may be waiting. Run each
+   * destination separately, so that a slow receiver only delays its own webhooks.
+   */
+  public async deliverDue(target: string | null = null): Promise<boolean> {
+    const { store, logger, onAttempt, reminders } = this.options;
+    const send = target === null ? this.options.send : this.targets.get(target);
+    if (!send) {
+      throw new Error(`Notify target "${target}" has no webhook of its own.`);
+    }
+    const claimed = store.claimDeliveries(this.now(), DELIVERY_LEASE_MS, DELIVERY_BATCH, target, [
+      ...this.targets.keys(),
+    ]);
 
     await Promise.all(
       claimed.map(async ({ id, payload, attempts, ticketId, milestoneId }) => {
         const result = await send(id, payload);
-        const details = { deliveryId: id, ticketId, milestoneId, attempts };
+        const details = { deliveryId: id, ticketId, milestoneId, target, attempts };
         if (result.ok) {
           store.transaction(() => {
             store.markDelivered(id, this.now());
@@ -178,14 +197,14 @@ export class EscalationWorker {
               store.checkTicketSoon(ticketId, this.now());
             }
           });
-          onAttempt?.('delivered');
+          onAttempt?.('delivered', target);
           logger.info(details, 'Webhook delivered');
           return;
         }
         const delay = RETRY_DELAYS_MS[attempts - 1];
         const retryAt = delay === undefined ? null : this.now() + delay;
         store.markAttemptFailed(id, result.error, retryAt);
-        onAttempt?.(retryAt === null ? 'failed' : 'retry');
+        onAttempt?.(retryAt === null ? 'failed' : 'retry', target);
         if (retryAt === null) {
           logger.error({ ...details, error: result.error }, 'Webhook failed; giving up');
         } else {
