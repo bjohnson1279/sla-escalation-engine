@@ -152,7 +152,7 @@ export const DiffSlaPoliciesRequestSchema = z
     baselinePolicy: SlaPolicyConfigSchema.optional(),
     candidatePolicyId: z.string().min(1).optional(),
     candidatePolicy: SlaPolicyConfigSchema.optional(),
-    tickets: z.array(SlaEvaluationInputSchema).min(1),
+    tickets: z.array(z.unknown()).min(1),
   })
   .refine((val) => Boolean(val.baselinePolicyId || val.baselinePolicy), {
     message: 'Either baselinePolicyId or inline baselinePolicy must be provided.',

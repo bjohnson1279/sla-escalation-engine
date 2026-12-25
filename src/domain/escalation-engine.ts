@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { DateTime } from 'luxon';
 import { BusinessClock } from './business-clock.js';
 import type { CompiledCalendar } from './compiled-calendar.js';
-import { InvalidPolicyError } from './errors.js';
+import { DomainError, InvalidPolicyError } from './errors.js';
 import { SlaStateMachine } from './sla-state-machine.js';
 import { formatUtcIso, parseUtcIsoTimestamp } from './timestamps.js';
 import type {
@@ -18,6 +18,7 @@ import type {
   SlaPolicyConfig,
   SlaPolicyDiffSummary,
   SlaStatus,
+  TicketDiffFailure,
   TicketPolicyDiff,
   TriggeredMilestone,
 } from './types.js';
@@ -578,10 +579,29 @@ export class EscalationEngine {
     let candidateBreachCount = 0;
     let totalElapsedDelta = 0;
     const ticketDiffs: TicketPolicyDiff[] = [];
+    const failedTickets: TicketDiffFailure[] = [];
 
-    for (const input of inputs) {
-      const baseline = EscalationEngine.evaluatePrepared(input, preparedBaseline);
-      const candidate = EscalationEngine.evaluatePrepared(input, preparedCandidate);
+    for (const [index, input] of inputs.entries()) {
+      let baseline: SlaEvaluation;
+      let candidate: SlaEvaluation;
+      try {
+        baseline = EscalationEngine.evaluatePrepared(input, preparedBaseline);
+        candidate = EscalationEngine.evaluatePrepared(input, preparedCandidate);
+      } catch (err) {
+        if (!(err instanceof DomainError)) {
+          throw err;
+        }
+        failedTickets.push({
+          index,
+          ticketId: input.ticketId,
+          error: {
+            code: err.code,
+            message: err.message,
+            ...(err.details ? { details: err.details } : {}),
+          },
+        });
+        continue;
+      }
 
       const baselineBreached = baseline.breachedMilestoneIds.length > 0;
       const candidateBreached = candidate.breachedMilestoneIds.length > 0;
@@ -639,11 +659,13 @@ export class EscalationEngine {
       candidatePolicyId: candidatePolicy.id,
       candidatePolicyDigest: preparedCandidate.digest,
       totalTickets: inputs.length,
+      comparedTickets: ticketDiffs.length,
       baselineBreachCount,
       candidateBreachCount,
       breachDeltaCount: candidateBreachCount - baselineBreachCount,
       elapsedBusinessMinutesDelta: totalElapsedDelta,
       ticketDiffs,
+      failedTickets,
     };
   }
 }

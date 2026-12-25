@@ -30,16 +30,21 @@ describe('request limits', () => {
       code: 'REQUEST_LIMIT_EXCEEDED',
       details: { limit: 'maxTicketSpanDays', max: 3660 },
     });
-    expect((await post('diff', { ...diffPolicies, tickets: [ticket(ANCIENT)] })).statusCode).toBe(422);
   });
 
-  it('fails only the over-long ticket in a batch', async () => {
+  it('fails only the over-long ticket in a batch or diff', async () => {
     const res = await post('batch', { policyId, tickets: [ticket(ANCIENT), ticket(RECENT)] });
     expect(res.statusCode).toBe(200);
     expect(res.json().results).toMatchObject([
       { ok: false, error: { code: 'REQUEST_LIMIT_EXCEEDED' } },
       { ok: true },
     ]);
+
+    const diff = await post('diff', { ...diffPolicies, tickets: [ticket(ANCIENT), ticket(RECENT)] });
+    expect(diff.json()).toMatchObject({
+      comparedTickets: 1,
+      failedTickets: [{ index: 0, error: { code: 'REQUEST_LIMIT_EXCEEDED' } }],
+    });
   });
 
   it.each([

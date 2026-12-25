@@ -154,6 +154,8 @@ export interface ActiveInterval {
 export type AuditEntryType =
   | 'EVENT_APPLIED'
   | 'EVENT_DEDUPLICATED'
+  | 'EVENT_REORDERED'
+  | 'EVENT_IGNORED'
   | 'BUSINESS_WINDOW_ROLLOVER'
   | 'ELAPSED_BUSINESS_MINUTES'
   | 'PAUSE_EXCLUSION'
@@ -271,15 +273,30 @@ export interface TicketPolicyDiff {
   policyDecisionDiff: PolicyDecisionDiff;
 }
 
+/** A ticket that could not be compared. It is left out of every count and total except totalTickets. */
+export interface TicketDiffFailure {
+  /** Position of the ticket in the request. */
+  index: number;
+  ticketId: string | null;
+  error: {
+    code: string;
+    message: string;
+    details?: Record<string, unknown>;
+  };
+}
+
 export interface SlaPolicyDiffSummary {
   baselinePolicyId: string;
   baselinePolicyDigest: string;
   candidatePolicyId: string;
   candidatePolicyDigest: string;
   totalTickets: number;
+  /** Tickets evaluated under both policies. */
+  comparedTickets: number;
   baselineBreachCount: number;
   candidateBreachCount: number;
   breachDeltaCount: number;
   elapsedBusinessMinutesDelta: number;
   ticketDiffs: TicketPolicyDiff[];
+  failedTickets: TicketDiffFailure[];
 }

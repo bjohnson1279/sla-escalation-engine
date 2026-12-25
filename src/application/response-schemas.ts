@@ -27,6 +27,8 @@ export const AuditEntrySchema = z
     type: z.enum([
       'EVENT_APPLIED',
       'EVENT_DEDUPLICATED',
+      'EVENT_REORDERED',
+      'EVENT_IGNORED',
       'BUSINESS_WINDOW_ROLLOVER',
       'ELAPSED_BUSINESS_MINUTES',
       'PAUSE_EXCLUSION',
@@ -153,6 +155,7 @@ export const SlaPolicyDiffSummarySchema = z
     candidatePolicyId: z.string(),
     candidatePolicyDigest: Sha256Schema,
     totalTickets: z.number().int(),
+    comparedTickets: z.number().int(),
     baselineBreachCount: z.number().int(),
     candidateBreachCount: z.number().int(),
     breachDeltaCount: z.number().int(),
@@ -181,6 +184,15 @@ export const SlaPolicyDiffSummarySchema = z
               escalationTierDelta: z.number().int(),
             })
             .strict(),
+        })
+        .strict(),
+    ),
+    failedTickets: z.array(
+      z
+        .object({
+          index: z.number().int(),
+          ticketId: z.string().nullable(),
+          error: ErrorBodySchema,
         })
         .strict(),
     ),
