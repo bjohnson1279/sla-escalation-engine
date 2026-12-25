@@ -24,6 +24,8 @@ const EnvSchema = z.object({
   WORKER_HOST: z.string().min(1).default('127.0.0.1'),
   WORKER_PORT: z.coerce.number().int().min(0).max(65_535).default(3100),
   WORKER_POLL_MS: z.coerce.number().int().min(100).max(60_000).default(1_000),
+  WORKER_REMINDER_MINUTES: z.coerce.number().int().min(0).max(100_000).default(60),
+  WORKER_REMINDER_LIMIT: z.coerce.number().int().min(1).max(100).default(5),
   WORKER_MAX_LATE_HOURS: z.coerce.number().positive().default(24),
 });
 

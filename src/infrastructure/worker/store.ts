@@ -34,6 +34,10 @@ export interface Delivery {
   lastError: string | null;
   createdAt: number;
   deliveredAt: number | null;
+  /** For a reminder, the id of the escalation it repeats. */
+  reminderOf: string | null;
+  acknowledgedAt: number | null;
+  acknowledgedBy: string | null;
 }
 
 export interface NewDelivery {
@@ -46,10 +50,12 @@ export interface NewDelivery {
   dedupeKey: string;
   status: 'pending' | 'skipped';
   payload: string;
+  reminderOf?: string;
 }
 
-const SCHEMA_VERSION = 1;
-const SCHEMA = `
+/** Each entry upgrades the database by one version. Never edit one that has been released. */
+const MIGRATIONS = [
+  `
   CREATE TABLE tickets (
     ticket_id TEXT PRIMARY KEY,
     policy_id TEXT NOT NULL,
@@ -85,14 +91,24 @@ const SCHEMA = `
   ) STRICT;
   CREATE INDEX deliveries_due ON deliveries (next_attempt_at) WHERE status = 'pending';
   CREATE INDEX deliveries_by_status ON deliveries (status, created_at);
-`;
+  `,
+  // Existing escalations count as acknowledged, so that upgrading doesn't send reminders
+  // for all of them at once.
+  `
+  ALTER TABLE deliveries ADD COLUMN reminder_of TEXT REFERENCES deliveries (id);
+  ALTER TABLE deliveries ADD COLUMN acknowledged_at INTEGER;
+  ALTER TABLE deliveries ADD COLUMN acknowledged_by TEXT;
+  UPDATE deliveries SET acknowledged_at = created_at;
+  `,
+];
 
 const TICKET_COLUMNS =
   'ticket_id AS ticketId, policy_id AS policyId, next_check_at AS nextCheckAt, last_error AS lastError';
 const DELIVERY_COLUMNS = `
   id, ticket_id AS ticketId, milestone_id AS milestoneId, status, payload, attempts,
   next_attempt_at AS nextAttemptAt, last_error AS lastError, created_at AS createdAt,
-  delivered_at AS deliveredAt`;
+  delivered_at AS deliveredAt, reminder_of AS reminderOf, acknowledged_at AS acknowledgedAt,
+  acknowledged_by AS acknowledgedBy`;
 
 /** All of the worker's persistent state, in one SQLite file. Times are epoch milliseconds. */
 export class WorkerStore {
@@ -108,11 +124,15 @@ export class WorkerStore {
       const { user_version: version } = this.db.prepare('PRAGMA user_version').get() as {
         user_version: number;
       };
-      if (version === 0) {
-        this.db.exec(`${SCHEMA} PRAGMA user_version = ${SCHEMA_VERSION};`);
-      } else if (version !== SCHEMA_VERSION) {
-        throw new Error(`Unsupported worker database version ${version}; expected ${SCHEMA_VERSION}.`);
+      if (version > MIGRATIONS.length) {
+        throw new Error(
+          `Worker database version ${version} is newer than this worker supports (${MIGRATIONS.length}).`,
+        );
       }
+      for (const migration of MIGRATIONS.slice(version)) {
+        this.db.exec(migration);
+      }
+      this.db.exec(`PRAGMA user_version = ${MIGRATIONS.length}`);
     });
   }
 
@@ -188,6 +208,16 @@ export class WorkerStore {
       .run(message, ticketId);
   }
 
+  /** Check an open ticket now, or keep its schedule if it is due even earlier. */
+  public checkTicketSoon(ticketId: string, now: number): void {
+    this.db
+      .prepare(
+        `UPDATE tickets SET next_check_at = MIN(COALESCE(next_check_at, ?1), ?1)
+         WHERE ticket_id = ?2 AND resolved = 0 AND last_error IS NULL`,
+      )
+      .run(now, ticketId);
+  }
+
   /** Re-check every open ticket, for example because the policies may have changed. */
   public scheduleAllOpenTickets(now: number): void {
     this.db.prepare('UPDATE tickets SET next_check_at = ? WHERE resolved = 0').run(now);
@@ -198,11 +228,13 @@ export class WorkerStore {
     this.db
       .prepare(
         `INSERT INTO deliveries
-           (id, ticket_id, milestone_id, metric, cycle, dedupe_key, status, payload, next_attempt_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           (id, ticket_id, milestone_id, metric, cycle, dedupe_key, status, payload,
+            reminder_of, next_attempt_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (ticket_id, dedupe_key) DO UPDATE SET
            status = excluded.status, payload = excluded.payload, attempts = 0,
-           next_attempt_at = excluded.next_attempt_at, last_error = NULL
+           next_attempt_at = excluded.next_attempt_at, last_error = NULL,
+           acknowledged_at = NULL, acknowledged_by = NULL
          WHERE deliveries.status = 'canceled'`,
       )
       .run(
@@ -214,13 +246,14 @@ export class WorkerStore {
         delivery.dedupeKey,
         delivery.status,
         delivery.payload,
+        delivery.reminderOf ?? null,
         now,
         now,
       );
   }
 
   /**
-   * Cancel unsent deliveries whose milestone no longer applies. Those from an earlier
+   * Cancel unsent escalations whose milestone no longer applies. Those from an earlier
    * resolution clock run are kept: they were real, and are still worth sending.
    */
   public cancelObsolete(
@@ -231,7 +264,8 @@ export class WorkerStore {
     const rows = this.db
       .prepare(
         `SELECT id, dedupe_key AS dedupeKey FROM deliveries
-         WHERE ticket_id = ? AND status = 'pending' AND (metric <> 'RESOLUTION' OR cycle = ?)`,
+         WHERE ticket_id = ? AND status = 'pending' AND reminder_of IS NULL
+           AND (metric <> 'RESOLUTION' OR cycle = ?)`,
       )
       .all(ticketId, resolutionCycle);
     const cancel = this.db.prepare("UPDATE deliveries SET status = 'canceled' WHERE id = ?");
@@ -240,6 +274,39 @@ export class WorkerStore {
         cancel.run(row.id as string);
       }
     }
+  }
+
+  /** An escalation followed by its reminders, oldest first. Canceled ones are left out. */
+  public escalationThread(ticketId: string, dedupeKey: string): Delivery[] {
+    return this.db
+      .prepare(
+        `SELECT ${DELIVERY_COLUMNS} FROM deliveries
+         WHERE ticket_id = ?1 AND status <> 'canceled' AND (dedupe_key = ?2 OR reminder_of =
+           (SELECT id FROM deliveries WHERE ticket_id = ?1 AND dedupe_key = ?2))
+         ORDER BY rowid`,
+      )
+      .all(ticketId, dedupeKey) as unknown as Delivery[];
+  }
+
+  /** Cancel a ticket's unsent reminders, except those for one escalation. */
+  public cancelReminders(ticketId: string, exceptEscalationId: string | null): void {
+    this.db
+      .prepare(
+        `UPDATE deliveries SET status = 'canceled'
+         WHERE ticket_id = ? AND status = 'pending' AND reminder_of IS NOT NULL AND reminder_of IS NOT ?`,
+      )
+      .run(ticketId, exceptEscalationId);
+  }
+
+  /** Acknowledge every escalation of a ticket so far. Returns how many were still open. */
+  public acknowledge(ticketId: string, by: string | null, now: number): number {
+    const result = this.db
+      .prepare(
+        `UPDATE deliveries SET acknowledged_at = ?, acknowledged_by = ?
+         WHERE ticket_id = ? AND reminder_of IS NULL AND status <> 'canceled' AND acknowledged_at IS NULL`,
+      )
+      .run(now, by, ticketId);
+    return Number(result.changes);
   }
 
   /**

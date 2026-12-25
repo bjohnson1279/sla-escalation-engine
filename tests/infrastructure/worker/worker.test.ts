@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingHttpHeaders, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -17,6 +18,7 @@ import {
   DELIVERY_LEASE_MS,
   EscalationWorker,
   RETRY_DELAYS_MS,
+  type ReminderOptions,
 } from '../../../src/infrastructure/worker/escalation-worker.js';
 import { startLoop } from '../../../src/infrastructure/worker/loop.js';
 import { createMetricsRegistry } from '../../../src/infrastructure/http/metrics.js';
@@ -63,7 +65,10 @@ let registry: ReturnType<typeof createMetricsRegistry>;
 const event = (type: string, atMs: number, extra: object = {}): TicketEvent =>
   ({ eventKey: `${type}-${atMs}`, type, timestamp: new Date(atMs).toISOString(), ...extra }) as TicketEvent;
 
-function start(policies: readonly SlaPolicyConfig[] = [...DEFAULT_POLICIES, RESET_POLICY, PRIORITY_POLICY]) {
+function start(
+  policies: readonly SlaPolicyConfig[] = [...DEFAULT_POLICIES, RESET_POLICY, PRIORITY_POLICY],
+  reminders?: ReminderOptions,
+) {
   store = new WorkerStore(dbPath);
   registry = createMetricsRegistry();
   worker = new EscalationWorker({
@@ -72,6 +77,7 @@ function start(policies: readonly SlaPolicyConfig[] = [...DEFAULT_POLICIES, RESE
     engine: new EvaluateSlaUseCase(policies),
     logger: { info() {}, warn() {}, error() {} },
     maxLateMs: 24 * HOUR,
+    ...(reminders && { reminders }),
     now: () => now,
     send: async (id, body) => {
       sent.push({ id, body: JSON.parse(body) });
@@ -297,6 +303,133 @@ describe('retries', () => {
   });
 });
 
+describe('reminders', () => {
+  const MINUTE = 60_000;
+  /** Every step of the way, as the real loops would. */
+  async function runUntil(ms: number): Promise<void> {
+    while (now < ms) {
+      await runAt(Math.min(ms, now + 10 * MINUTE));
+      worker.checkDueTickets();
+    }
+  }
+  const log = () =>
+    sent.map(({ body }) => `${body.data.milestone.milestoneId}#${body.data.reminder?.number ?? 0}`);
+
+  beforeEach(() => {
+    store.close();
+    start(undefined, { everyMinutes: 30, limit: 2 });
+    worker.ingest('T1', POLICY, [event('OPENED', OPENED_AT)]);
+  });
+
+  it('repeats an unacknowledged escalation until the limit, and a breach takes over', async () => {
+    await runUntil(OPENED_AT + HOUR + 20 * MINUTE);
+    expect(log()).toEqual(['fr-warn-60#0']);
+    await runUntil(OPENED_AT + 5 * HOUR);
+    expect(log()).toEqual([
+      'fr-warn-60#0',
+      'fr-warn-60#1',
+      'fr-breach-120#0',
+      'fr-breach-120#1',
+      'fr-breach-120#2',
+    ]);
+    expect(sent[1]!.body).toMatchObject({
+      type: 'sla.milestone.reminder',
+      timestamp: '2026-03-16T15:30:00.000Z',
+      data: { slaStatus: 'WARNING', reminder: { escalationId: sent[0]!.id, number: 1 } },
+    });
+    expect(new Set(sent.map((s) => s.id)).size).toBe(5);
+  });
+
+  it('stops when acknowledged, and starts again for a later escalation', async () => {
+    await runUntil(OPENED_AT + HOUR);
+    expect(worker.acknowledge('T1', 'dana')).toBe(1);
+    expect(worker.acknowledge('T1', 'kim')).toBe(0);
+    await runUntil(OPENED_AT + 2.5 * HOUR);
+    expect(log()).toEqual(['fr-warn-60#0', 'fr-breach-120#0', 'fr-breach-120#1']);
+    expect(store.listDeliveries({ limit: 10 }).at(-1)).toMatchObject({ acknowledgedBy: 'dana' });
+  });
+
+  it('cancels a reminder that is still being retried when it is acknowledged', async () => {
+    await runUntil(OPENED_AT + HOUR);
+    respond = () => ({ ok: false, error: 'HTTP 500' });
+    await runAt(OPENED_AT + 1.5 * HOUR);
+    expect(store.countDeliveries().get('pending')).toBe(1);
+    worker.acknowledge('T1', null);
+    expect(store.countDeliveries().get('pending')).toBeUndefined();
+    expect(store.countDeliveries().get('canceled')).toBe(1);
+  });
+
+  it('stops on a first response, waits during a pause, and counts again after it', async () => {
+    await runUntil(OPENED_AT + HOUR + 10 * MINUTE);
+    worker.ingest('T1', undefined, [event('PAUSED', now, { reason: 'WAITING_ON_CUSTOMER' })]);
+    await runUntil(OPENED_AT + 3 * HOUR);
+    expect(log()).toEqual(['fr-warn-60#0']);
+    worker.ingest('T1', undefined, [event('RESUMED', now)]);
+    await runUntil(OPENED_AT + 3 * HOUR + 20 * MINUTE);
+    expect(log()).toEqual(['fr-warn-60#0']);
+    await runUntil(OPENED_AT + 3 * HOUR + 30 * MINUTE);
+    expect(log()).toEqual(['fr-warn-60#0', 'fr-warn-60#1']);
+    worker.ingest('T1', undefined, [event('FIRST_RESPONSE', now)]);
+    await runUntil(OPENED_AT + 5 * HOUR);
+    expect(log()).toHaveLength(2);
+  });
+
+  it('counts business time, so nothing is sent overnight', async () => {
+    // Opened at 15:50 in New York, so it warns at 16:50, ten minutes before closing.
+    const opened = Date.parse('2026-03-17T19:50:00Z');
+    worker.ingest('T1', undefined, [event('FIRST_RESPONSE', now)]);
+    now = opened;
+    worker.ingest('T2', POLICY, [event('OPENED', opened)]);
+    await runUntil(opened + HOUR);
+    sent = [];
+    await runUntil(Date.parse('2026-03-18T13:10:00Z'));
+    expect(sent.filter((s) => s.body.data.ticketId === 'T2')).toEqual([]);
+    await runUntil(Date.parse('2026-03-18T13:20:00Z'));
+    expect(sent.filter((s) => s.body.data.ticketId === 'T2')).toHaveLength(1);
+  });
+
+  it('sends one reminder, not a backlog, after a long outage', async () => {
+    await runUntil(OPENED_AT + HOUR);
+    worker.ingest('T1', undefined, [event('FIRST_RESPONSE', OPENED_AT + 10 * MINUTE)]);
+    await runUntil(OPENED_AT + 6 * HOUR);
+    sent = [];
+    store.close();
+    start(undefined, { everyMinutes: 30, limit: 5 });
+    store.scheduleAllOpenTickets(now);
+    await runAt(OPENED_AT + 7.9 * HOUR);
+    expect(log()).toEqual(['res-warn-360#1']);
+  });
+
+  it('sends none when they are turned off', async () => {
+    store.close();
+    start();
+    await runUntil(OPENED_AT + 5 * HOUR);
+    expect(log()).toEqual(['fr-warn-60#0', 'fr-breach-120#0']);
+  });
+});
+
+it('upgrades a version 1 database without reminding about old escalations', async () => {
+  store.close();
+  rmSync(dbPath, { force: true });
+  mkdirSync(join(dir, 'nested'), { recursive: true });
+  const old = new DatabaseSync(dbPath);
+  old.exec(readFileSync(new URL('./worker-v1.sql', import.meta.url), 'utf8'));
+  old.close();
+
+  start(undefined, { everyMinutes: 30, limit: 5 });
+  now = OPENED_AT + 1.75 * HOUR;
+  store.scheduleAllOpenTickets(now);
+  await runAt(now);
+  expect(sent).toEqual([]);
+  expect(statuses()).toEqual({ 'fr-warn-60': 'delivered' });
+  await runAt(OPENED_AT + 2 * HOUR);
+  expect(sentMilestones()).toEqual(['fr-breach-120']);
+
+  store.close();
+  start();
+  expect(statuses()).toMatchObject({ 'fr-warn-60': 'delivered' });
+});
+
 describe('webhook sender', () => {
   let server: Server;
   let received: { headers: IncomingHttpHeaders; body: string }[];
@@ -405,6 +538,32 @@ describe('worker API', () => {
       headers: { authorization },
     });
     expect(pending.json()).toEqual({ deliveries: [] });
+  });
+
+  it('acknowledges a ticket, with or without a name', async () => {
+    const app = api();
+    worker.ingest('T1', POLICY, [event('OPENED', OPENED_AT)]);
+    await runAt(OPENED_AT + HOUR);
+    const acknowledge = (ticketId: string, payload?: object) =>
+      app.inject({
+        method: 'POST',
+        url: `/api/v1/tickets/${ticketId}/acknowledge`,
+        headers: { authorization },
+        ...(payload && { payload }),
+      });
+    expect((await acknowledge('T1', { by: 'dana' })).json()).toEqual({
+      ticketId: 'T1',
+      acknowledgedEscalations: 1,
+    });
+    expect((await acknowledge('T1')).json().acknowledgedEscalations).toBe(0);
+    expect((await acknowledge('nope')).statusCode).toBe(404);
+    expect((await acknowledge('T1', { by: '' })).statusCode).toBe(400);
+    const { deliveries } = (
+      await app.inject({ url: '/api/v1/deliveries', headers: { authorization } })
+    ).json();
+    expect(deliveries).toMatchObject([
+      { acknowledgedBy: 'dana', acknowledgedAtUtc: '2026-03-16T15:00:00.000Z', reminderOf: null },
+    ]);
   });
 
   it('reports what needs attention at /metrics, to callers with the token', async () => {

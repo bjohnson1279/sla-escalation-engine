@@ -174,6 +174,7 @@ curl -X POST http://127.0.0.1:3100/api/v1/tickets/TKT-1001/events \
 | --- | --- |
 | `POST /api/v1/tickets/:ticketId/events` | Add events. `policyId` is required the first time; sending another later switches the policy. Safe to repeat. |
 | `GET /api/v1/tickets/:ticketId` | Current evaluation, next check time and deliveries |
+| `POST /api/v1/tickets/:ticketId/acknowledge` | Stop reminders. The body is optional: `{"by":"dana"}` |
 | `GET /api/v1/deliveries?status=failed` | Deliveries, newest first. Also filters by `ticketId`; `limit` defaults to 100 |
 | `POST /api/v1/deliveries/:id/retry` | Send a `failed` or `skipped` delivery again |
 | `GET /metrics` | See [Metrics](#metrics) |
@@ -200,9 +201,17 @@ If a batch of events makes no sense for the ticket, for example `RESUMED` arrivi
 
 - Any 2xx response counts as delivered. Anything else, redirects included, is retried 9 times over about 16 hours and then marked `failed`.
 - A webhook can arrive more than once, for example after a crash, always with the same `webhook-id`. Use it to ignore repeats. Order is not guaranteed.
-- Each milestone is sent once per ticket. With `"reopenBehavior": "RESET"`, resolution milestones can be sent again after a reopen.
+- Each milestone is sent once per ticket, not counting reminders. With `"reopenBehavior": "RESET"`, resolution milestones can be sent again after a reopen.
 - An unsent webhook is canceled if a late event means its milestone no longer applies. One that was already sent is not retracted.
 - Milestones that triggered more than 24 hours before the worker first noticed them are recorded as `skipped`, so importing old tickets doesn't send a flood.
+
+**Reminders** repeat an escalation that nobody has acknowledged. They have the type `sla.milestone.reminder` and add `data.reminder`, with the `escalationId` (the original `webhook-id`) and the `number` of the reminder.
+
+- One is sent every 60 business minutes, on the policy's calendar, so a 9-to-5 ticket stays quiet overnight. They stop after 5.
+- Only a ticket's most serious open escalation is repeated: a breach takes over from its warning, and has its own 5.
+- Acknowledging covers every escalation of the ticket so far. A later milestone is sent, and repeated, as usual.
+- They also stop when the metric does, for example on a first response, and wait while its clock is paused. Assigning a ticket doesn't stop them.
+- They follow a delivered webhook. One that `failed` or was `skipped` isn't repeated unless you retry it.
 
 | Variable | Default | |
 | --- | --- | --- |
@@ -212,6 +221,8 @@ If a batch of events makes no sense for the ticket, for example `RESUMED` arrivi
 | `WORKER_DB_PATH` | `./data/worker.db` | SQLite file; keep it on a local disk that persists |
 | `WORKER_HOST`, `WORKER_PORT` | `127.0.0.1`, `3100` | |
 | `WORKER_POLL_MS` | `1000` | How often to look for due work |
+| `WORKER_REMINDER_MINUTES` | `60` | Business minutes between reminders; `0` turns them off |
+| `WORKER_REMINDER_LIMIT` | `5` | Reminders per escalation |
 | `WORKER_MAX_LATE_HOURS` | `24` | Age after which a newly noticed milestone is `skipped` |
 
 Run one worker per database. Storage is SQLite through Node's built-in `node:sqlite`, which needs Node 22.13 or later and prints an experimental warning on Node 22. Resolved tickets and old deliveries are kept until you delete them.
