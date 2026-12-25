@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 import Fastify from 'fastify';
 import { EvaluateSlaUseCase } from '../../application/evaluate-sla.use-case.js';
+import { createMetricsRegistry } from '../http/metrics.js';
 import { registerWorkerApi } from './api.js';
 import { loadConfig, loadPolicies } from './config.js';
 import { EscalationWorker } from './escalation-worker.js';
 import { startLoop } from './loop.js';
+import { registerWorkerMetrics } from './metrics.js';
 import { WorkerStore } from './store.js';
 import { createWebhookSender } from './webhook.js';
 
@@ -15,10 +17,12 @@ async function main(): Promise<void> {
   const engine = new EvaluateSlaUseCase(loadPolicies(config.WORKER_POLICIES_FILE));
   const store = new WorkerStore(config.WORKER_DB_PATH);
   const app = Fastify({ logger: true });
+  const registry = createMetricsRegistry();
   const worker = new EscalationWorker({
     store,
     engine,
     logger: app.log,
+    onAttempt: registerWorkerMetrics(registry, store),
     maxLateMs: config.WORKER_MAX_LATE_HOURS * 3_600_000,
     send: createWebhookSender({
       url: config.WEBHOOK_URL,
@@ -26,7 +30,7 @@ async function main(): Promise<void> {
       timeoutMs: WEBHOOK_TIMEOUT_MS,
     }),
   });
-  registerWorkerApi(app, { worker, store, apiToken: config.WORKER_API_TOKEN });
+  registerWorkerApi(app, { worker, store, apiToken: config.WORKER_API_TOKEN, registry });
 
   // Policies may have changed while the worker was down.
   store.scheduleAllOpenTickets(Date.now());

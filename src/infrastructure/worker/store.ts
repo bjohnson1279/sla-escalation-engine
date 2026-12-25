@@ -287,6 +287,32 @@ export class WorkerStore {
     return result.changes > 0;
   }
 
+  public countDeliveries(): Map<DeliveryStatus, number> {
+    const rows = this.db.prepare('SELECT status, COUNT(*) AS n FROM deliveries GROUP BY status').all();
+    return new Map(rows.map((row) => [row.status as DeliveryStatus, row.n as number]));
+  }
+
+  /** When the oldest delivery still waiting was created. */
+  public oldestPendingDelivery(): number | null {
+    const row = this.db
+      .prepare("SELECT MIN(created_at) AS at FROM deliveries WHERE status = 'pending'")
+      .get();
+    return row?.at as number | null;
+  }
+
+  /** The earliest scheduled ticket check, which may be in the past or the future. */
+  public earliestCheck(): number | null {
+    const row = this.db
+      .prepare('SELECT MIN(next_check_at) AS at FROM tickets WHERE next_check_at IS NOT NULL')
+      .get();
+    return row?.at as number | null;
+  }
+
+  public countTicketErrors(): number {
+    const row = this.db.prepare('SELECT COUNT(*) AS n FROM tickets WHERE last_error IS NOT NULL').get();
+    return row?.n as number;
+  }
+
   public getDelivery(id: string): Delivery | undefined {
     return this.db.prepare(`SELECT ${DELIVERY_COLUMNS} FROM deliveries WHERE id = ?`).get(id) as
       | Delivery
