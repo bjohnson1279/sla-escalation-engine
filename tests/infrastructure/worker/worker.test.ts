@@ -14,6 +14,7 @@ import {
 import type { SlaPolicyConfig, TicketEvent } from '../../../src/domain/types.js';
 import { buildWorkerApi } from '../../../src/infrastructure/worker/api.js';
 import {
+  defaultTarget,
   findUnusedTargets,
   loadConfig,
   loadPolicies,
@@ -28,6 +29,7 @@ import {
 import { startLoop } from '../../../src/infrastructure/worker/loop.js';
 import { createMetricsRegistry } from '../../../src/infrastructure/http/metrics.js';
 import { registerWorkerMetrics } from '../../../src/infrastructure/worker/metrics.js';
+import { buildSlackMessage, createSlackSender } from '../../../src/infrastructure/worker/slack.js';
 import { WorkerStore } from '../../../src/infrastructure/worker/store.js';
 import {
   createWebhookSender,
@@ -312,6 +314,82 @@ describe('retries', () => {
   });
 });
 
+describe('Slack messages', () => {
+  const body = (milestone: object = {}, data: object = {}) => ({
+    data: {
+      ticketId: 'TKT-1',
+      policyId: POLICY,
+      currentPriority: null,
+      milestone: {
+        milestoneId: 'fr-breach-120',
+        name: 'First Response Breach (2h)',
+        metric: 'FIRST_RESPONSE' as const,
+        severity: 'BREACH' as const,
+        escalationTier: 2,
+        thresholdBusinessMinutes: 120,
+        elapsedBusinessMinutesAtEvaluation: 125.5,
+        triggeredAtUtc: '2026-03-16T16:00:00.000Z',
+        ...milestone,
+      },
+      ...data,
+    },
+  });
+
+  it('says what happened to which ticket', () => {
+    const message = buildSlackMessage(body({ notifyTarget: 'duty' }, { currentPriority: 'P1' })) as any;
+    expect(message.text).toBe('🔴 SLA breach · TKT-1 · First Response Breach (2h)');
+    expect(message.blocks[0].text.text).toBe('🔴 SLA breach · TKT-1');
+    expect(message.blocks[2].fields.map((f: any) => f.text)).toEqual([
+      '*Metric*\nFirst response',
+      '*Business time used*\n2h 5m',
+      '*Triggered*\n<!date^1773676800^{date_short_pretty} {time}|2026-03-16T16:00:00.000Z>',
+      '*Tier*\n2',
+      '*Priority*\nP1',
+      '*For*\nduty',
+    ]);
+    const reminder = buildSlackMessage(body({ severity: 'WARNING' }, { reminder: { number: 2 } })) as any;
+    expect(reminder.text).toMatch(/^🟡 Reminder 2: SLA warning · TKT-1 · /);
+  });
+
+  it('never lets ticket data mention a channel, and stays within the header limit', () => {
+    const evil = `<!channel> & ${'x'.repeat(600)}`;
+    const message = buildSlackMessage(
+      body({ name: evil, notifyTarget: evil }, { ticketId: evil, currentPriority: evil }),
+    ) as any;
+    const parsed = [message.text, ...message.blocks[2].fields.map((f: any) => f.text)].join('\n');
+    expect(parsed).not.toContain('<!channel>');
+    expect(parsed).toContain('&lt;!channel&gt; &amp; x');
+    expect(message.blocks[0].text).toMatchObject({ type: 'plain_text' });
+    expect(message.blocks[0].text.text).toHaveLength(150);
+  });
+
+  it('waits as long as the receiver asks before retrying, but at most an hour', async () => {
+    for (const [ticketId, retryAfterMs, wait] of [
+      ['T1', 90_000, 90_000],
+      ['T2', 1_000, RETRY_DELAYS_MS[0]],
+      ['T3', 24 * HOUR, HOUR],
+    ] as const) {
+      now = OPENED_AT;
+      respond = () => ({ ok: false, error: 'HTTP 429', retryAfterMs });
+      worker.ingest(ticketId, POLICY, [event('OPENED', OPENED_AT)]);
+      now = OPENED_AT + HOUR;
+      worker.checkDueTickets();
+      await worker.deliverDue();
+      expect(store.listDeliveries({ ticketId, limit: 1 })[0]!.nextAttemptAt).toBe(now + wait!);
+    }
+  });
+
+  it('can send one at a time', async () => {
+    for (const ticketId of ['T1', 'T2']) {
+      worker.ingest(ticketId, POLICY, [event('OPENED', OPENED_AT)]);
+    }
+    now = OPENED_AT + HOUR;
+    worker.checkDueTickets();
+    expect(await worker.deliverDue(null, 1)).toBe(true);
+    expect(sent).toHaveLength(1);
+  });
+});
+
 describe('webhook targets', () => {
   const LEAD = 'support-tier-1-lead'; // notified by fr-warn-60, not by fr-breach-120
   let toLead: { id: string; body: any }[];
@@ -404,6 +482,9 @@ describe('webhook targets', () => {
     expect(loadTargets(undefined).size).toBe(0);
     expect([...load(JSON.stringify({ [LEAD]: good }))]).toEqual([[LEAD, good]]);
 
+    const slack = { type: 'slack', url: 'https://hooks.slack.com/services/T0/B0/x' };
+    expect(load(JSON.stringify({ [LEAD]: slack })).get(LEAD)).toEqual(slack);
+
     const problem = (text: string): string => {
       try {
         load(text);
@@ -414,6 +495,10 @@ describe('webhook targets', () => {
     };
     expect(problem(JSON.stringify({ [LEAD]: { url: 'ftp://x' } }))).toMatch(/lead\.url: [^]*lead\.secret: /);
     expect(problem(JSON.stringify({ [LEAD]: { ...good, sercet: 'x' } }))).toContain('sercet');
+    expect(problem(JSON.stringify({ [LEAD]: { ...good, type: 'pager' } }))).toContain(`${LEAD}.type`);
+    for (const url of ['https://example.com/services/T0', 'https://hooks.slack.com.evil.test/x', 'http://hooks.slack.com/x']) {
+      expect(problem(JSON.stringify({ [LEAD]: { type: 'slack', url } }))).toContain(`${LEAD}.url: must be a Slack`);
+    }
     for (const text of [`{"a": {"secret": ${SECRET}}}`, JSON.stringify({ a: { ...good, secret: `${SECRET}!` } })]) {
       expect(problem(text)).toContain(file);
       expect(problem(text)).not.toContain(SECRET);
@@ -634,23 +719,28 @@ describe('webhook sender', () => {
   let server: Server;
   let received: { headers: IncomingHttpHeaders; body: string }[];
   let status: number | 'hang';
+  let answer: { headers?: Record<string, string>; body?: string };
+  let url: string;
   let send: WebhookSender;
 
   beforeEach(async () => {
     received = [];
     status = 204;
+    answer = {};
     server = createServer((req, res) => {
       let body = '';
       req.on('data', (chunk) => (body += chunk));
       req.on('end', () => {
         received.push({ headers: req.headers, body });
         if (status !== 'hang') {
-          res.writeHead(status, status === 302 ? { location: '/elsewhere' } : {}).end();
+          res
+            .writeHead(status, status === 302 ? { location: '/elsewhere' } : answer.headers)
+            .end(answer.body);
         }
       });
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/hook`;
+    url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/hook`;
     send = createWebhookSender({ url, secret: SECRET, timeoutMs: 300 });
   });
 
@@ -680,6 +770,33 @@ describe('webhook sender', () => {
     expect(await send('msg_1', '{}')).toMatchObject({ ok: false, error: /timeout/i });
     const refused = createWebhookSender({ url: 'http://127.0.0.1:1', secret: SECRET, timeoutMs: 300 });
     expect((await refused('msg_1', '{}')).ok).toBe(false);
+  });
+
+  it('posts to Slack, and reports why Slack refused and how long to wait', async () => {
+    const slack = createSlackSender({ url, timeoutMs: 300 });
+    worker.ingest('T1', POLICY, [event('OPENED', OPENED_AT)]);
+    now = OPENED_AT + HOUR;
+    worker.checkDueTickets();
+    const { payload } = store.listDeliveries({ limit: 1 })[0]!;
+
+    status = 200;
+    answer = { body: 'ok' };
+    expect(await slack('msg_1', payload)).toEqual({ ok: true });
+    expect(JSON.parse(received[0]!.body)).toEqual(buildSlackMessage(JSON.parse(payload)));
+    expect(received[0]!.headers['content-type']).toBe('application/json');
+
+    status = 404;
+    answer = { body: 'no_service' };
+    expect(await slack('msg_1', payload)).toEqual({ ok: false, error: 'HTTP 404: no_service' });
+    status = 429;
+    answer = { headers: { 'retry-after': '30' }, body: '<html>slow down</html>' };
+    expect(await slack('msg_1', payload)).toEqual({
+      ok: false,
+      error: 'HTTP 429',
+      retryAfterMs: 30_000,
+    });
+    status = 'hang';
+    expect(await slack('msg_1', payload)).toMatchObject({ ok: false, error: /timeout/i });
   });
 });
 
@@ -833,6 +950,17 @@ describe('configuration', () => {
       WORKER_PORT: 3100,
       WORKER_HOST: '127.0.0.1',
     });
+  });
+
+  it('needs exactly one default destination', () => {
+    const slackUrl = 'https://hooks.slack.com/services/T0/B0/x';
+    const { WEBHOOK_URL: _, WEBHOOK_SECRET: __, ...bare } = env;
+    const resolve = (extra: object) => defaultTarget(loadConfig({ ...bare, ...extra }));
+    expect(resolve(env)).toEqual({ url: env.WEBHOOK_URL, secret: SECRET });
+    expect(resolve({ SLACK_WEBHOOK_URL: slackUrl })).toEqual({ type: 'slack', url: slackUrl });
+    for (const extra of [{}, { WEBHOOK_URL: env.WEBHOOK_URL }, { ...env, SLACK_WEBHOOK_URL: slackUrl }]) {
+      expect(() => resolve(extra)).toThrow(/either WEBHOOK_URL/);
+    }
   });
 
   it('names every bad variable without printing its value', () => {

@@ -22,7 +22,10 @@ export function signWebhook(key: Buffer, id: string, timestampSeconds: number, b
   return `v1,${signature}`;
 }
 
-export type SendResult = { ok: true } | { ok: false; error: string };
+export type SendResult =
+  | { ok: true }
+  /** With retryAfterMs, the receiver asked not to be called again before then. */
+  | { ok: false; error: string; retryAfterMs?: number };
 export type WebhookSender = (id: string, body: string) => Promise<SendResult>;
 
 export interface WebhookOptions {
@@ -38,27 +41,65 @@ export function createWebhookSender(options: WebhookOptions): WebhookSender {
 
   return async (id, body) => {
     const timestamp = Math.floor(now() / 1000);
-    try {
-      const response = await fetch(options.url, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'user-agent': 'sla-escalation-worker',
-          'webhook-id': id,
-          'webhook-timestamp': String(timestamp),
-          'webhook-signature': signWebhook(key, id, timestamp, body),
-        },
-        body,
-        // A redirect counts as a failure, so signed payloads only go to the configured URL.
-        redirect: 'manual',
-        signal: AbortSignal.timeout(options.timeoutMs),
-      });
-      await response.body?.cancel();
-      return response.ok ? { ok: true } : { ok: false, error: `HTTP ${response.status}` };
-    } catch (err) {
-      return { ok: false, error: describeFetchError(err) };
+    const result = await postJson(
+      options.url,
+      body,
+      {
+        'webhook-id': id,
+        'webhook-timestamp': String(timestamp),
+        'webhook-signature': signWebhook(key, id, timestamp, body),
+      },
+      options.timeoutMs,
+    );
+    if ('error' in result) {
+      return { ok: false, error: result.error };
     }
+    const { ok, status } = result.response;
+    return ok ? { ok: true } : { ok: false, error: `HTTP ${status}` };
   };
+}
+
+/** POST a JSON body. Returns the response, with the start of its text if it failed, or why there was none. */
+export async function postJson(
+  url: string,
+  body: string,
+  headers: Record<string, string>,
+  timeoutMs: number,
+): Promise<{ response: Response; text: string } | { error: string }> {
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'user-agent': 'sla-escalation-worker',
+        ...headers,
+      },
+      body,
+      // A redirect counts as a failure, so payloads only go to the configured URL.
+      redirect: 'manual',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return { response, text: await readError(response) };
+  } catch (err) {
+    return { error: describeFetchError(err) };
+  }
+}
+
+/** Read the first chunk of a failed response and drop the rest. The status is what matters. */
+async function readError(response: Response): Promise<string> {
+  if (response.ok) {
+    await response.body?.cancel();
+    return '';
+  }
+  const reader = response.body?.getReader();
+  try {
+    const chunk = await reader?.read();
+    return new TextDecoder().decode(chunk?.value as Uint8Array | undefined).trim();
+  } catch {
+    return '';
+  } finally {
+    reader?.cancel().catch(() => {});
+  }
 }
 
 function describeFetchError(err: unknown): string {
