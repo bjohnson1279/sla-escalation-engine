@@ -57,6 +57,8 @@ export interface EscalationWorkerOptions {
   maxLateMs: number;
   /** Without it, no reminders are sent. */
   reminders?: ReminderOptions;
+  /** How long to keep a ticket after it is resolved. Without it, tickets are kept forever. */
+  retentionMs?: number;
   now?: () => number;
   /** Called after each delivery attempt, for metrics. */
   onAttempt?: (outcome: AttemptOutcome) => void;
@@ -146,6 +148,19 @@ export class EscalationWorker {
     return due.length === TICKET_BATCH;
   }
 
+  /** Delete tickets that were resolved too long ago. Returns true when more may be waiting. */
+  public deleteOldTickets(): boolean {
+    const { store, logger, retentionMs } = this.options;
+    if (retentionMs === undefined) {
+      return false;
+    }
+    const deleted = store.deleteResolvedTickets(this.now() - retentionMs, TICKET_BATCH);
+    if (deleted > 0) {
+      logger.info({ deleted }, 'Deleted old resolved tickets');
+    }
+    return deleted === TICKET_BATCH;
+  }
+
   /** Send due webhooks. Returns true when more may be waiting. */
   public async deliverDue(): Promise<boolean> {
     const { store, send, logger, onAttempt, reminders } = this.options;
@@ -226,6 +241,7 @@ export class EscalationWorker {
       ticketId,
       nextCheckAt(evaluation, events, reminderDue, now),
       evaluation.currentState === 'RESOLVED',
+      now,
     );
     return evaluation;
   }

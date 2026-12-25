@@ -11,6 +11,7 @@ import { WorkerStore } from './store.js';
 import { createWebhookSender } from './webhook.js';
 
 const WEBHOOK_TIMEOUT_MS = 15_000;
+const CLEANUP_INTERVAL_MS = 3_600_000;
 
 async function main(): Promise<void> {
   const config = loadConfig(process.env);
@@ -29,6 +30,9 @@ async function main(): Promise<void> {
         everyMinutes: config.WORKER_REMINDER_MINUTES,
         limit: config.WORKER_REMINDER_LIMIT,
       },
+    }),
+    ...(config.WORKER_RETENTION_DAYS > 0 && {
+      retentionMs: config.WORKER_RETENTION_DAYS * 86_400_000,
     }),
     send: createWebhookSender({
       url: config.WEBHOOK_URL,
@@ -54,13 +58,19 @@ async function main(): Promise<void> {
     (err) => app.log.error({ err }, 'Delivering webhooks failed'),
   );
 
+  const stopCleanup = startLoop(
+    () => worker.deleteOldTickets(),
+    CLEANUP_INTERVAL_MS,
+    (err) => app.log.error({ err }, 'Deleting old tickets failed'),
+  );
+
   let stopping = false;
   const shutdown = async (): Promise<void> => {
     if (stopping) {
       return;
     }
     stopping = true;
-    await Promise.all([app.close(), stopChecks(), stopDeliveries()]);
+    await Promise.all([app.close(), stopChecks(), stopDeliveries(), stopCleanup()]);
     store.close();
   };
   process.on('SIGTERM', () => void shutdown());

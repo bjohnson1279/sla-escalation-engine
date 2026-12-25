@@ -223,9 +223,12 @@ If a batch of events makes no sense for the ticket, for example `RESUMED` arrivi
 | `WORKER_POLL_MS` | `1000` | How often to look for due work |
 | `WORKER_REMINDER_MINUTES` | `60` | Business minutes between reminders; `0` turns them off |
 | `WORKER_REMINDER_LIMIT` | `5` | Reminders per escalation |
+| `WORKER_RETENTION_DAYS` | `90` | Days to keep a ticket after it is resolved; `0` keeps everything |
 | `WORKER_MAX_LATE_HOURS` | `24` | Age after which a newly noticed milestone is `skipped` |
 
-Run one worker per database. Storage is SQLite through Node's built-in `node:sqlite`, which needs Node 22.13 or later and prints an experimental warning on Node 22. Resolved tickets and old deliveries are kept until you delete them.
+Run one worker per database. Storage is SQLite through Node's built-in `node:sqlite`, which needs Node 22.13 or later and prints an experimental warning on Node 22.
+
+**Cleanup** runs hourly and permanently deletes tickets, with their events and deliveries, once they have been resolved, with no new events, for `WORKER_RETENTION_DAYS`. The time counts from when the worker received the last event, so importing old tickets doesn't delete them at once. Open tickets are never deleted, and neither is one with a webhook still being sent. To reopen a deleted ticket, send its full history again with a `policyId`. SQLite reuses the freed space, so the file stops growing but doesn't shrink; run `VACUUM` on it with the worker stopped to shrink it.
 
 ### Metrics
 

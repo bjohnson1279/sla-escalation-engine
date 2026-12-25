@@ -100,6 +100,13 @@ const MIGRATIONS = [
   ALTER TABLE deliveries ADD COLUMN acknowledged_by TEXT;
   UPDATE deliveries SET acknowledged_at = created_at;
   `,
+  // When existing tickets were resolved isn't known, so their retention period starts now.
+  `
+  ALTER TABLE tickets ADD COLUMN resolved_at INTEGER;
+  UPDATE tickets SET resolved_at = CAST(unixepoch('subsec') * 1000 AS INTEGER) WHERE resolved = 1;
+  CREATE INDEX tickets_resolved ON tickets (resolved_at) WHERE resolved_at IS NOT NULL;
+  CREATE INDEX deliveries_reminder_of ON deliveries (reminder_of);
+  `,
 ];
 
 const TICKET_COLUMNS =
@@ -172,11 +179,16 @@ export class WorkerStore {
     const insert = this.db.prepare(
       'INSERT INTO ticket_events (ticket_id, event_key, body) VALUES (?, ?, ?) ON CONFLICT DO NOTHING',
     );
-    return events.reduce(
-      (added, event) =>
-        added + Number(insert.run(ticketId, event.eventKey, JSON.stringify(event)).changes),
+    const added = events.reduce(
+      (count, event) =>
+        count + Number(insert.run(ticketId, event.eventKey, JSON.stringify(event)).changes),
       0,
     );
+    if (added > 0) {
+      // Anything new restarts the retention period, even a reopen and resolve that arrive together.
+      this.db.prepare('UPDATE tickets SET resolved_at = NULL WHERE ticket_id = ?').run(ticketId);
+    }
+    return added;
   }
 
   public listEvents(ticketId: string): TicketEvent[] {
@@ -194,12 +206,46 @@ export class WorkerStore {
       .all(now, limit) as unknown as TicketRecord[];
   }
 
-  public scheduleTicket(ticketId: string, nextCheckAt: number | null, resolved: boolean): void {
+  public scheduleTicket(
+    ticketId: string,
+    nextCheckAt: number | null,
+    resolved: boolean,
+    now: number,
+  ): void {
     this.db
       .prepare(
-        'UPDATE tickets SET next_check_at = ?, resolved = ?, last_error = NULL WHERE ticket_id = ?',
+        `UPDATE tickets SET next_check_at = ?1, resolved = ?2, last_error = NULL,
+           resolved_at = CASE WHEN ?2 = 1 THEN COALESCE(resolved_at, ?3) END
+         WHERE ticket_id = ?4`,
       )
-      .run(nextCheckAt, Number(resolved), ticketId);
+      .run(nextCheckAt, Number(resolved), now, ticketId);
+  }
+
+  /**
+   * Permanently delete tickets, with their events and deliveries, that have been
+   * resolved, without new events, since before the cutoff. A ticket with a check or a webhook still due is kept.
+   */
+  public deleteResolvedTickets(cutoff: number, limit: number): number {
+    return this.transaction(() => {
+      const rows = this.db
+        .prepare(
+          `SELECT ticket_id AS ticketId FROM tickets
+           WHERE resolved_at < ? AND next_check_at IS NULL AND NOT EXISTS (
+             SELECT 1 FROM deliveries
+             WHERE deliveries.ticket_id = tickets.ticket_id AND deliveries.status = 'pending')
+           ORDER BY resolved_at LIMIT ?`,
+        )
+        .all(cutoff, limit);
+      const deletes = ['deliveries', 'ticket_events', 'tickets'].map((table) =>
+        this.db.prepare(`DELETE FROM ${table} WHERE ticket_id = ?`),
+      );
+      for (const row of rows) {
+        for (const statement of deletes) {
+          statement.run(row.ticketId as string);
+        }
+      }
+      return rows.length;
+    });
   }
 
   public recordTicketError(ticketId: string, message: string): void {

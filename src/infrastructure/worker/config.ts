@@ -26,6 +26,7 @@ const EnvSchema = z.object({
   WORKER_POLL_MS: z.coerce.number().int().min(100).max(60_000).default(1_000),
   WORKER_REMINDER_MINUTES: z.coerce.number().int().min(0).max(100_000).default(60),
   WORKER_REMINDER_LIMIT: z.coerce.number().int().min(1).max(100).default(5),
+  WORKER_RETENTION_DAYS: z.coerce.number().min(0).max(36_500).default(90),
   WORKER_MAX_LATE_HOURS: z.coerce.number().positive().default(24),
 });
 
