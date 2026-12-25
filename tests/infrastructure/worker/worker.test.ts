@@ -1,0 +1,486 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type IncomingHttpHeaders, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Webhook } from 'standardwebhooks';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { EvaluateSlaUseCase } from '../../../src/application/evaluate-sla.use-case.js';
+import {
+  DEFAULT_POLICIES,
+  STANDARD_US_BUSINESS_POLICY,
+} from '../../../src/domain/default-policies.js';
+import type { SlaPolicyConfig, TicketEvent } from '../../../src/domain/types.js';
+import { buildWorkerApi } from '../../../src/infrastructure/worker/api.js';
+import { loadConfig, loadPolicies } from '../../../src/infrastructure/worker/config.js';
+import {
+  DELIVERY_LEASE_MS,
+  EscalationWorker,
+  RETRY_DELAYS_MS,
+} from '../../../src/infrastructure/worker/escalation-worker.js';
+import { startLoop } from '../../../src/infrastructure/worker/loop.js';
+import { WorkerStore } from '../../../src/infrastructure/worker/store.js';
+import {
+  createWebhookSender,
+  type SendResult,
+  type WebhookSender,
+} from '../../../src/infrastructure/worker/webhook.js';
+
+const HOUR = 3_600_000;
+const SECRET = `whsec_${Buffer.alloc(32, 7).toString('base64')}`;
+const TOKEN = 'test-token-that-is-long-enough';
+const POLICY = 'standard-us-business';
+/** Monday 10:00 in New York, one hour into the business day. */
+const OPENED_AT = Date.parse('2026-03-16T14:00:00Z');
+
+const RESET_POLICY: SlaPolicyConfig = {
+  ...STANDARD_US_BUSINESS_POLICY,
+  id: 'reset',
+  reopenBehavior: 'RESET',
+};
+const PRIORITY_POLICY: SlaPolicyConfig = {
+  ...STANDARD_US_BUSINESS_POLICY,
+  id: 'priority',
+  priorityMilestones: {
+    P1: STANDARD_US_BUSINESS_POLICY.milestones.map((m) => ({
+      ...m,
+      thresholdBusinessMinutes: m.thresholdBusinessMinutes / 2,
+    })),
+  },
+};
+
+let dir: string;
+let dbPath: string;
+let now: number;
+let sent: { id: string; body: any }[];
+let respond: () => SendResult;
+let store: WorkerStore;
+let worker: EscalationWorker;
+
+const event = (type: string, atMs: number, extra: object = {}): TicketEvent =>
+  ({ eventKey: `${type}-${atMs}`, type, timestamp: new Date(atMs).toISOString(), ...extra }) as TicketEvent;
+
+function start(policies: readonly SlaPolicyConfig[] = [...DEFAULT_POLICIES, RESET_POLICY, PRIORITY_POLICY]) {
+  store = new WorkerStore(dbPath);
+  worker = new EscalationWorker({
+    store,
+    engine: new EvaluateSlaUseCase(policies),
+    logger: { info() {}, warn() {}, error() {} },
+    maxLateMs: 24 * HOUR,
+    now: () => now,
+    send: async (id, body) => {
+      sent.push({ id, body: JSON.parse(body) });
+      return respond();
+    },
+  });
+}
+
+async function runAt(ms: number): Promise<void> {
+  now = ms;
+  while (worker.checkDueTickets());
+  while (await worker.deliverDue());
+}
+
+const sentMilestones = () => sent.map((s) => s.body.data.milestone.milestoneId);
+const statuses = (ticketId = 'T1') =>
+  Object.fromEntries(
+    store.listDeliveries({ ticketId, limit: 100 }).map((d) => [d.milestoneId, d.status]),
+  );
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'sla-worker-'));
+  dbPath = join(dir, 'nested', 'worker.db');
+  now = OPENED_AT;
+  sent = [];
+  respond = () => ({ ok: true });
+  start();
+});
+
+afterEach(() => {
+  store.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe('milestone scheduling', () => {
+  it('sends each milestone once, at the moment it comes due', async () => {
+    worker.ingest('T1', POLICY, [event('OPENED', OPENED_AT)]);
+    expect(store.getTicket('T1')?.nextCheckAt).toBe(OPENED_AT + HOUR);
+
+    await runAt(OPENED_AT + HOUR - 1);
+    expect(sent).toEqual([]);
+
+    await runAt(OPENED_AT + HOUR);
+    expect(sentMilestones()).toEqual(['fr-warn-60']);
+    expect(sent[0]!.body).toMatchObject({
+      type: 'sla.milestone.triggered',
+      timestamp: '2026-03-16T15:00:00.000Z',
+      data: {
+        ticketId: 'T1',
+        policyId: POLICY,
+        slaStatus: 'WARNING',
+        milestone: { severity: 'WARNING', notifyTarget: 'support-tier-1-lead' },
+      },
+    });
+
+    await runAt(OPENED_AT + HOUR + 1);
+    expect(sent).toHaveLength(1);
+    await runAt(OPENED_AT + 2 * HOUR);
+    expect(sentMilestones()).toEqual(['fr-warn-60', 'fr-breach-120']);
+  });
+
+  it('stops checking a paused ticket and moves the deadline on resume', async () => {
+    worker.ingest('T1', POLICY, [event('OPENED', OPENED_AT)]);
+    now = OPENED_AT + HOUR / 2;
+    worker.ingest('T1', undefined, [event('PAUSED', now, { reason: 'WAITING_ON_CUSTOMER' })]);
+    expect(store.getTicket('T1')?.nextCheckAt).toBeNull();
+
+    await runAt(OPENED_AT + 3 * HOUR);
+    expect(sent).toEqual([]);
+    worker.ingest('T1', undefined, [event('RESUMED', now)]);
+    expect(store.getTicket('T1')?.nextCheckAt).toBe(OPENED_AT + 3.5 * HOUR);
+  });
+
+  it('cancels an unsent webhook that a late event makes wrong, and revives it if it applies again', async () => {
+    respond = () => ({ ok: false, error: 'HTTP 500' });
+    worker.ingest('T1', POLICY, [event('OPENED', OPENED_AT)]);
+    await runAt(OPENED_AT + HOUR);
+    expect(statuses()).toEqual({ 'fr-warn-60': 'pending' });
+
+    worker.ingest('T1', undefined, [
+      event('PAUSED', OPENED_AT + HOUR / 2, { reason: 'WAITING_ON_CUSTOMER' }),
+    ]);
+    expect(statuses()).toEqual({ 'fr-warn-60': 'canceled' });
+
+    respond = () => ({ ok: true });
+    worker.ingest('T1', undefined, [event('RESUMED', now)]);
+    await runAt(OPENED_AT + 1.5 * HOUR);
+    expect(statuses()).toEqual({ 'fr-warn-60': 'delivered' });
+    expect(new Set(sent.map((s) => s.id)).size).toBe(1);
+  });
+
+  it('sends resolution milestones again only when a reopen resets the clock', async () => {
+    const DAY = 24 * HOUR;
+    const events = [
+      event('OPENED', OPENED_AT),
+      event('FIRST_RESPONSE', OPENED_AT + 1),
+      event('RESOLVED', OPENED_AT + 6.5 * HOUR),
+      event('REOPENED', OPENED_AT + DAY),
+    ];
+    for (const [ticketId, policyId] of [['T1', POLICY], ['T2', 'reset']] as const) {
+      for (const e of events) {
+        now = Date.parse(e.timestamp);
+        worker.ingest(ticketId, policyId, [e]);
+        await worker.deliverDue();
+      }
+      await runAt(OPENED_AT + DAY + 6.5 * HOUR);
+      sent = sent.filter((s) => s.body.data.milestone.milestoneId === 'res-warn-360');
+      expect(sent).toHaveLength(ticketId === 'T1' ? 1 : 2);
+      sent = [];
+    }
+  });
+
+  it('applies a new priority at once', async () => {
+    worker.ingest('T1', 'priority', [event('OPENED', OPENED_AT)]);
+    await runAt(OPENED_AT + 0.75 * HOUR);
+    expect(sent).toEqual([]);
+    worker.ingest('T1', undefined, [event('PRIORITY_CHANGED', now, { priority: 'P1' })]);
+    await worker.deliverDue();
+    expect(sentMilestones()).toEqual(['fr-warn-60']);
+  });
+
+  it('waits for an event whose timestamp is slightly ahead of the local clock', () => {
+    worker.ingest('T1', POLICY, [event('OPENED', OPENED_AT + 1_000)]);
+    expect(store.getTicket('T1')?.nextCheckAt).toBe(OPENED_AT + 1_000);
+    worker.checkDueTickets();
+    now += 1_000;
+    worker.checkDueTickets();
+    expect(store.getTicket('T1')).toMatchObject({
+      nextCheckAt: OPENED_AT + 1_000 + HOUR,
+      lastError: null,
+    });
+  });
+
+  it('records old milestones as skipped, and sends them on request', async () => {
+    now = OPENED_AT + 30 * 24 * HOUR;
+    worker.ingest('T1', POLICY, [event('OPENED', OPENED_AT)]);
+    await worker.deliverDue();
+    expect(sent).toEqual([]);
+    expect(Object.values(statuses())).toEqual(Array(4).fill('skipped'));
+
+    const { id } = store.listDeliveries({ limit: 1 })[0]!;
+    expect(store.retryDelivery(id, now)).toBe(true);
+    await worker.deliverDue();
+    expect(sent.map((s) => s.id)).toEqual([id]);
+  });
+
+  it('stores nothing when the events make no sense', () => {
+    worker.ingest('T1', POLICY, [event('OPENED', OPENED_AT)]);
+    expect(() => worker.ingest('T1', undefined, [event('RESUMED', now)])).toThrow();
+    expect(() => worker.ingest('T1', undefined, [event('RESOLVED', now + HOUR)])).toThrow(/future/);
+    expect(() => worker.ingest('T2', undefined, [event('OPENED', now)])).toThrow();
+    expect(store.listEvents('T1')).toHaveLength(1);
+    expect(store.getTicket('T2')).toBeUndefined();
+  });
+});
+
+describe('restarts', () => {
+  it('sends what came due while it was down, without repeating what was sent', async () => {
+    worker.ingest('T1', POLICY, [event('OPENED', OPENED_AT)]);
+    await runAt(OPENED_AT + HOUR);
+    store.close();
+    start();
+    store.scheduleAllOpenTickets(now);
+    await runAt(OPENED_AT + 2.5 * HOUR);
+    expect(sentMilestones()).toEqual(['fr-warn-60', 'fr-breach-120']);
+  });
+
+  it('sends again, with the same id, after dying in the middle of a delivery', async () => {
+    worker.ingest('T1', POLICY, [event('OPENED', OPENED_AT)]);
+    now = OPENED_AT + HOUR;
+    worker.checkDueTickets();
+    const [claimed] = store.claimDeliveries(now, DELIVERY_LEASE_MS, 10);
+    store.close();
+    start();
+
+    await runAt(now + DELIVERY_LEASE_MS - 1);
+    expect(sent).toEqual([]);
+    await runAt(now + 1);
+    expect(sent.map((s) => s.id)).toEqual([claimed!.id]);
+  });
+
+  it('keeps working when one ticket uses a removed policy, and recovers when it returns', async () => {
+    worker.ingest('T1', 'reset', [event('OPENED', OPENED_AT)]);
+    worker.ingest('T2', POLICY, [event('OPENED', OPENED_AT)]);
+    store.close();
+    start(DEFAULT_POLICIES);
+    await runAt(OPENED_AT + HOUR);
+    expect(sent.map((s) => s.body.data.ticketId)).toEqual(['T2']);
+    expect(store.getTicket('T1')?.lastError).toContain('reset');
+
+    store.close();
+    start();
+    store.scheduleAllOpenTickets(now);
+    await runAt(now);
+    expect(sent.map((s) => s.body.data.ticketId)).toEqual(['T2', 'T1']);
+  });
+});
+
+describe('retries', () => {
+  it('backs off, gives up, and can be retried by hand', async () => {
+    respond = () => ({ ok: false, error: 'HTTP 503' });
+    worker.ingest('T1', POLICY, [event('OPENED', OPENED_AT)]);
+    // Resolve the ticket so that only one milestone triggers.
+    now = OPENED_AT + 1.5 * HOUR;
+    worker.ingest('T1', undefined, [event('RESOLVED', now)]);
+    await worker.deliverDue();
+    for (const [i, delay] of RETRY_DELAYS_MS.entries()) {
+      expect(sent).toHaveLength(i + 1);
+      await runAt(now + delay - 1);
+      expect(sent).toHaveLength(i + 1);
+      await runAt(now + 1);
+    }
+    expect(sent).toHaveLength(RETRY_DELAYS_MS.length + 1);
+    const failed = store.listDeliveries({ status: 'failed', limit: 10 });
+    expect(failed).toMatchObject([{ attempts: 10, lastError: 'HTTP 503' }]);
+    await runAt(now + 48 * HOUR);
+    expect(sent).toHaveLength(10);
+
+    respond = () => ({ ok: true });
+    store.retryDelivery(failed[0]!.id, now);
+    await worker.deliverDue();
+    expect(statuses()).toEqual({ 'fr-warn-60': 'delivered' });
+  });
+});
+
+describe('webhook sender', () => {
+  let server: Server;
+  let received: { headers: IncomingHttpHeaders; body: string }[];
+  let status: number | 'hang';
+  let send: WebhookSender;
+
+  beforeEach(async () => {
+    received = [];
+    status = 204;
+    server = createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => (body += chunk));
+      req.on('end', () => {
+        received.push({ headers: req.headers, body });
+        if (status !== 'hang') {
+          res.writeHead(status, status === 302 ? { location: '/elsewhere' } : {}).end();
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/hook`;
+    send = createWebhookSender({ url, secret: SECRET, timeoutMs: 300 });
+  });
+
+  afterEach(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  it('is accepted by the reference Standard Webhooks library, and rejected once tampered with', async () => {
+    const body = JSON.stringify({ hello: 'wörld' });
+    expect(await send('msg_1', body)).toEqual({ ok: true });
+    const { headers, body: receivedBody } = received[0]!;
+    const verifier = new Webhook(SECRET);
+    expect(verifier.verify(receivedBody, headers as Record<string, string>)).toEqual({
+      hello: 'wörld',
+    });
+    expect(() => verifier.verify(`${receivedBody} `, headers as Record<string, string>)).toThrow();
+  });
+
+  it('treats errors, redirects, timeouts and refused connections as failures', async () => {
+    status = 500;
+    expect(await send('msg_1', '{}')).toEqual({ ok: false, error: 'HTTP 500' });
+    status = 302;
+    expect(await send('msg_1', '{}')).toEqual({ ok: false, error: 'HTTP 302' });
+    expect(received).toHaveLength(2);
+    status = 'hang';
+    expect(await send('msg_1', '{}')).toMatchObject({ ok: false, error: /timeout/i });
+    const refused = createWebhookSender({ url: 'http://127.0.0.1:1', secret: SECRET, timeoutMs: 300 });
+    expect((await refused('msg_1', '{}')).ok).toBe(false);
+  });
+});
+
+describe('worker API', () => {
+  const authorization = `Bearer ${TOKEN}`;
+  const api = () => buildWorkerApi({ worker, store, apiToken: TOKEN, now: () => now });
+
+  it('requires the token everywhere but /health', async () => {
+    const app = api();
+    expect((await app.inject('/health')).statusCode).toBe(200);
+    for (const headers of [{}, { authorization: 'Bearer wrong' }, { authorization: TOKEN }]) {
+      const res = await app.inject({ url: '/api/v1/deliveries', headers });
+      expect(res.statusCode).toBe(401);
+      expect(res.headers['content-type']).toContain('application/problem+json');
+    }
+    const post = await app.inject({
+      method: 'POST',
+      url: '/api/v1/tickets/T1/events',
+      payload: { policyId: POLICY, events: [event('OPENED', OPENED_AT)] },
+    });
+    expect(post.statusCode).toBe(401);
+    expect(store.getTicket('T1')).toBeUndefined();
+  });
+
+  it('accepts events, repeats included, and shows the ticket and its deliveries', async () => {
+    const app = api();
+    const post = () =>
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/tickets/T1/events',
+        headers: { authorization },
+        payload: { policyId: POLICY, events: [event('OPENED', OPENED_AT)] },
+      });
+    expect((await post()).json()).toEqual({
+      ticketId: 'T1',
+      addedEvents: 1,
+      slaStatus: 'ON_TRACK',
+      currentState: 'OPEN',
+      nextCheckAtUtc: '2026-03-16T15:00:00.000Z',
+    });
+    expect((await post()).json().addedEvents).toBe(0);
+
+    await runAt(OPENED_AT + HOUR);
+    const ticket = (await app.inject({ url: '/api/v1/tickets/T1', headers: { authorization } })).json();
+    expect(ticket.evaluation.slaStatus).toBe('WARNING');
+    expect(ticket.deliveries).toMatchObject([{ status: 'delivered', attempts: 1 }]);
+
+    const retry = await app.inject({
+      method: 'POST',
+      url: `/api/v1/deliveries/${ticket.deliveries[0].id}/retry`,
+      headers: { authorization },
+    });
+    expect(retry.statusCode).toBe(409);
+    const pending = await app.inject({
+      url: '/api/v1/deliveries?status=pending',
+      headers: { authorization },
+    });
+    expect(pending.json()).toEqual({ deliveries: [] });
+  });
+
+  it('answers bad requests with problem details', async () => {
+    const app = api();
+    const status = async (method: 'GET' | 'POST', url: string, payload?: object) =>
+      (await app.inject({ method, url, headers: { authorization }, ...(payload && { payload }) }))
+        .statusCode;
+    const events = [event('OPENED', OPENED_AT)];
+    expect(await status('GET', '/api/v1/tickets/nope')).toBe(404);
+    expect(await status('POST', '/api/v1/deliveries/nope/retry')).toBe(404);
+    expect(await status('GET', '/api/v1/deliveries?status=nope')).toBe(400);
+    expect(await status('POST', '/api/v1/tickets/T1/events', { policyId: POLICY, events: [] })).toBe(400);
+    expect(await status('POST', '/api/v1/tickets/T1/events', { policyId: 'nope', events })).toBe(404);
+    expect(
+      await status('POST', '/api/v1/tickets/T1/events', {
+        policyId: POLICY,
+        events: [...events, event('RESUMED', OPENED_AT)],
+      }),
+    ).toBe(422);
+  });
+});
+
+describe('configuration', () => {
+  const env = { WEBHOOK_URL: 'https://example.com/hook', WEBHOOK_SECRET: SECRET, WORKER_API_TOKEN: TOKEN };
+
+  it('applies defaults and treats empty variables as missing', () => {
+    expect(loadConfig({ ...env, WORKER_PORT: '' })).toMatchObject({
+      WORKER_PORT: 3100,
+      WORKER_HOST: '127.0.0.1',
+    });
+  });
+
+  it('names every bad variable without printing its value', () => {
+    const bad = { WEBHOOK_URL: 'ftp://x', WEBHOOK_SECRET: 'whsec_c2hvcnQ=', WORKER_API_TOKEN: 'short' };
+    const error = (() => {
+      try {
+        loadConfig(bad);
+      } catch (err) {
+        return (err as Error).message;
+      }
+      return '';
+    })();
+    for (const [name, value] of Object.entries(bad)) {
+      expect(error).toContain(name);
+      expect(error).not.toContain(value);
+    }
+  });
+
+  it('loads policies from a file and rejects duplicates', () => {
+    const path = join(dir, 'policies.json');
+    writeFileSync(path, JSON.stringify([RESET_POLICY]));
+    expect(loadPolicies(path).map((p) => p.id)).toEqual(['reset']);
+    writeFileSync(path, JSON.stringify([RESET_POLICY, RESET_POLICY]));
+    expect(() => loadPolicies(path)).toThrow(/more than once/);
+  });
+});
+
+describe('loop', () => {
+  it('survives errors and waits for the running task when stopped', async () => {
+    let runs = 0;
+    let finished = 0;
+    const errors: unknown[] = [];
+    const stop = startLoop(
+      async () => {
+        runs += 1;
+        if (runs === 1) {
+          throw new Error('boom');
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        finished += 1;
+        return true;
+      },
+      1,
+      (err) => errors.push(err),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await stop();
+    expect(errors).toHaveLength(1);
+    expect(finished).toBe(runs - 1);
+    const after = runs;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(runs).toBe(after);
+  });
+});

@@ -1,0 +1,310 @@
+import { randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type { SlaMetric, TicketEvent } from '../../domain/types.js';
+
+export const DELIVERY_STATUSES = ['pending', 'delivered', 'failed', 'skipped', 'canceled'] as const;
+
+/**
+ * - pending: waiting to be sent, or to be retried.
+ * - delivered: the receiver answered 2xx.
+ * - failed: every attempt failed.
+ * - skipped: already too old when first noticed, so never sent.
+ * - canceled: stopped applying before it was sent (e.g. a late event paused the clock).
+ */
+export type DeliveryStatus = (typeof DELIVERY_STATUSES)[number];
+
+export interface TicketRecord {
+  ticketId: string;
+  policyId: string;
+  nextCheckAt: number | null;
+  lastError: string | null;
+}
+
+export interface Delivery {
+  id: string;
+  ticketId: string;
+  milestoneId: string;
+  status: DeliveryStatus;
+  /** The exact JSON body, kept so that every attempt sends the same bytes. */
+  payload: string;
+  attempts: number;
+  nextAttemptAt: number;
+  lastError: string | null;
+  createdAt: number;
+  deliveredAt: number | null;
+}
+
+export interface NewDelivery {
+  ticketId: string;
+  milestoneId: string;
+  metric: SlaMetric;
+  /** Identifies the resolution clock run it belongs to; it changes when a reopen resets the clock. */
+  cycle: string;
+  /** One delivery is created per ticket and key. */
+  dedupeKey: string;
+  status: 'pending' | 'skipped';
+  payload: string;
+}
+
+const SCHEMA_VERSION = 1;
+const SCHEMA = `
+  CREATE TABLE tickets (
+    ticket_id TEXT PRIMARY KEY,
+    policy_id TEXT NOT NULL,
+    next_check_at INTEGER,
+    last_error TEXT,
+    resolved INTEGER NOT NULL DEFAULT 0
+  ) STRICT;
+  CREATE INDEX tickets_due ON tickets (next_check_at) WHERE next_check_at IS NOT NULL;
+
+  CREATE TABLE ticket_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_id TEXT NOT NULL REFERENCES tickets (ticket_id),
+    event_key TEXT NOT NULL,
+    body TEXT NOT NULL,
+    UNIQUE (ticket_id, event_key)
+  ) STRICT;
+
+  CREATE TABLE deliveries (
+    id TEXT PRIMARY KEY,
+    ticket_id TEXT NOT NULL REFERENCES tickets (ticket_id),
+    milestone_id TEXT NOT NULL,
+    metric TEXT NOT NULL,
+    cycle TEXT NOT NULL,
+    dedupe_key TEXT NOT NULL,
+    status TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER NOT NULL,
+    last_error TEXT,
+    created_at INTEGER NOT NULL,
+    delivered_at INTEGER,
+    UNIQUE (ticket_id, dedupe_key)
+  ) STRICT;
+  CREATE INDEX deliveries_due ON deliveries (next_attempt_at) WHERE status = 'pending';
+  CREATE INDEX deliveries_by_status ON deliveries (status, created_at);
+`;
+
+const TICKET_COLUMNS =
+  'ticket_id AS ticketId, policy_id AS policyId, next_check_at AS nextCheckAt, last_error AS lastError';
+const DELIVERY_COLUMNS = `
+  id, ticket_id AS ticketId, milestone_id AS milestoneId, status, payload, attempts,
+  next_attempt_at AS nextAttemptAt, last_error AS lastError, created_at AS createdAt,
+  delivered_at AS deliveredAt`;
+
+/** All of the worker's persistent state, in one SQLite file. Times are epoch milliseconds. */
+export class WorkerStore {
+  private readonly db: DatabaseSync;
+
+  constructor(path: string) {
+    if (path !== ':memory:') {
+      mkdirSync(dirname(path), { recursive: true });
+    }
+    this.db = new DatabaseSync(path);
+    this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+    this.transaction(() => {
+      const { user_version: version } = this.db.prepare('PRAGMA user_version').get() as {
+        user_version: number;
+      };
+      if (version === 0) {
+        this.db.exec(`${SCHEMA} PRAGMA user_version = ${SCHEMA_VERSION};`);
+      } else if (version !== SCHEMA_VERSION) {
+        throw new Error(`Unsupported worker database version ${version}; expected ${SCHEMA_VERSION}.`);
+      }
+    });
+  }
+
+  public close(): void {
+    this.db.close();
+  }
+
+  public transaction<T>(work: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = work();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  public getTicket(ticketId: string): TicketRecord | undefined {
+    return this.db
+      .prepare(`SELECT ${TICKET_COLUMNS} FROM tickets WHERE ticket_id = ?`)
+      .get(ticketId) as TicketRecord | undefined;
+  }
+
+  public saveTicket(ticketId: string, policyId: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO tickets (ticket_id, policy_id) VALUES (?, ?)
+         ON CONFLICT (ticket_id) DO UPDATE SET policy_id = excluded.policy_id`,
+      )
+      .run(ticketId, policyId);
+  }
+
+  /** Store events in delivery order. The first delivery of an eventKey wins. */
+  public appendEvents(ticketId: string, events: readonly TicketEvent[]): number {
+    const insert = this.db.prepare(
+      'INSERT INTO ticket_events (ticket_id, event_key, body) VALUES (?, ?, ?) ON CONFLICT DO NOTHING',
+    );
+    return events.reduce(
+      (added, event) =>
+        added + Number(insert.run(ticketId, event.eventKey, JSON.stringify(event)).changes),
+      0,
+    );
+  }
+
+  public listEvents(ticketId: string): TicketEvent[] {
+    return this.db
+      .prepare('SELECT body FROM ticket_events WHERE ticket_id = ? ORDER BY seq')
+      .all(ticketId)
+      .map((row) => JSON.parse(row.body as string) as TicketEvent);
+  }
+
+  public ticketsDue(now: number, limit: number): TicketRecord[] {
+    return this.db
+      .prepare(
+        `SELECT ${TICKET_COLUMNS} FROM tickets WHERE next_check_at <= ? ORDER BY next_check_at LIMIT ?`,
+      )
+      .all(now, limit) as unknown as TicketRecord[];
+  }
+
+  public scheduleTicket(ticketId: string, nextCheckAt: number | null, resolved: boolean): void {
+    this.db
+      .prepare(
+        'UPDATE tickets SET next_check_at = ?, resolved = ?, last_error = NULL WHERE ticket_id = ?',
+      )
+      .run(nextCheckAt, Number(resolved), ticketId);
+  }
+
+  public recordTicketError(ticketId: string, message: string): void {
+    this.db
+      .prepare('UPDATE tickets SET next_check_at = NULL, last_error = ? WHERE ticket_id = ?')
+      .run(message, ticketId);
+  }
+
+  /** Re-check every open ticket, for example because the policies may have changed. */
+  public scheduleAllOpenTickets(now: number): void {
+    this.db.prepare('UPDATE tickets SET next_check_at = ? WHERE resolved = 0').run(now);
+  }
+
+  /** Create a delivery unless the ticket already has one for this key. A canceled one is revived. */
+  public recordDelivery(delivery: NewDelivery, now: number): void {
+    this.db
+      .prepare(
+        `INSERT INTO deliveries
+           (id, ticket_id, milestone_id, metric, cycle, dedupe_key, status, payload, next_attempt_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (ticket_id, dedupe_key) DO UPDATE SET
+           status = excluded.status, payload = excluded.payload, attempts = 0,
+           next_attempt_at = excluded.next_attempt_at, last_error = NULL
+         WHERE deliveries.status = 'canceled'`,
+      )
+      .run(
+        `msg_${randomUUID()}`,
+        delivery.ticketId,
+        delivery.milestoneId,
+        delivery.metric,
+        delivery.cycle,
+        delivery.dedupeKey,
+        delivery.status,
+        delivery.payload,
+        now,
+        now,
+      );
+  }
+
+  /**
+   * Cancel unsent deliveries whose milestone no longer applies. Those from an earlier
+   * resolution clock run are kept: they were real, and are still worth sending.
+   */
+  public cancelObsolete(
+    ticketId: string,
+    resolutionCycle: string,
+    currentKeys: ReadonlySet<string>,
+  ): void {
+    const rows = this.db
+      .prepare(
+        `SELECT id, dedupe_key AS dedupeKey FROM deliveries
+         WHERE ticket_id = ? AND status = 'pending' AND (metric <> 'RESOLUTION' OR cycle = ?)`,
+      )
+      .all(ticketId, resolutionCycle);
+    const cancel = this.db.prepare("UPDATE deliveries SET status = 'canceled' WHERE id = ?");
+    for (const row of rows) {
+      if (!currentKeys.has(row.dedupeKey as string)) {
+        cancel.run(row.id as string);
+      }
+    }
+  }
+
+  /**
+   * Take due deliveries and hide them until the lease ends. If the process dies while
+   * sending, they become due again, so a webhook can arrive twice but is never lost.
+   */
+  public claimDeliveries(now: number, leaseMs: number, limit: number): Delivery[] {
+    return this.db
+      .prepare(
+        `UPDATE deliveries SET attempts = attempts + 1, next_attempt_at = ?
+         WHERE id IN (
+           SELECT id FROM deliveries WHERE status = 'pending' AND next_attempt_at <= ?
+           ORDER BY next_attempt_at LIMIT ?)
+         RETURNING ${DELIVERY_COLUMNS}`,
+      )
+      .all(now + leaseMs, now, limit) as unknown as Delivery[];
+  }
+
+  public markDelivered(id: string, now: number): void {
+    this.db
+      .prepare(
+        "UPDATE deliveries SET status = 'delivered', delivered_at = ?, last_error = NULL WHERE id = ?",
+      )
+      .run(now, id);
+  }
+
+  /** Record a failed attempt. With no retry time left the delivery is marked failed. */
+  public markAttemptFailed(id: string, error: string, retryAt: number | null): void {
+    this.db
+      .prepare(
+        `UPDATE deliveries SET last_error = ?, status = ?, next_attempt_at = COALESCE(?, next_attempt_at)
+         WHERE id = ? AND status = 'pending'`,
+      )
+      .run(error, retryAt === null ? 'failed' : 'pending', retryAt, id);
+  }
+
+  /** Send a failed or skipped delivery again. Returns false when it is in another state. */
+  public retryDelivery(id: string, now: number): boolean {
+    const result = this.db
+      .prepare(
+        `UPDATE deliveries SET status = 'pending', attempts = 0, next_attempt_at = ?
+         WHERE id = ? AND status IN ('failed', 'skipped')`,
+      )
+      .run(now, id);
+    return result.changes > 0;
+  }
+
+  public getDelivery(id: string): Delivery | undefined {
+    return this.db.prepare(`SELECT ${DELIVERY_COLUMNS} FROM deliveries WHERE id = ?`).get(id) as
+      | Delivery
+      | undefined;
+  }
+
+  /** Newest first. */
+  public listDeliveries(filter: {
+    ticketId?: string;
+    status?: DeliveryStatus;
+    limit: number;
+  }): Delivery[] {
+    return this.db
+      .prepare(
+        `SELECT ${DELIVERY_COLUMNS} FROM deliveries
+         WHERE (?1 IS NULL OR ticket_id = ?1) AND (?2 IS NULL OR status = ?2)
+         ORDER BY created_at DESC, rowid DESC LIMIT ?3`,
+      )
+      .all(filter.ticketId ?? null, filter.status ?? null, filter.limit) as unknown as Delivery[];
+  }
+}
