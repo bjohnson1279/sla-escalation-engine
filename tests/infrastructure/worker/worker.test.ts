@@ -68,6 +68,7 @@ const event = (type: string, atMs: number, extra: object = {}): TicketEvent =>
 function start(
   policies: readonly SlaPolicyConfig[] = [...DEFAULT_POLICIES, RESET_POLICY, PRIORITY_POLICY],
   reminders?: ReminderOptions,
+  retentionMs?: number,
 ) {
   store = new WorkerStore(dbPath);
   registry = createMetricsRegistry();
@@ -78,6 +79,7 @@ function start(
     logger: { info() {}, warn() {}, error() {} },
     maxLateMs: 24 * HOUR,
     ...(reminders && { reminders }),
+    ...(retentionMs !== undefined && { retentionMs }),
     now: () => now,
     send: async (id, body) => {
       sent.push({ id, body: JSON.parse(body) });
@@ -408,6 +410,82 @@ describe('reminders', () => {
   });
 });
 
+describe('cleanup', () => {
+  const DAY = 24 * HOUR;
+  const RETENTION = 90 * DAY;
+  let resolvedAt: number;
+
+  beforeEach(async () => {
+    store.close();
+    start(undefined, { everyMinutes: 30, limit: 1 }, RETENTION);
+    for (const ticketId of ['T1', 'OPEN']) {
+      worker.ingest(ticketId, POLICY, [event('OPENED', OPENED_AT)]);
+    }
+    await runAt(OPENED_AT + HOUR);
+    await runAt(OPENED_AT + 1.5 * HOUR);
+    resolvedAt = now;
+    worker.ingest('T1', undefined, [event('RESOLVED', now)]);
+  });
+
+  it('deletes a resolved ticket with its reminders once its time is up, and no open one', () => {
+    expect(store.listDeliveries({ ticketId: 'T1', limit: 10 })).toHaveLength(2);
+    now = resolvedAt + RETENTION;
+    worker.deleteOldTickets();
+    expect(store.getTicket('T1')).toBeDefined();
+
+    now += 1;
+    worker.deleteOldTickets();
+    expect(store.getTicket('T1')).toBeUndefined();
+    expect(store.listEvents('T1')).toEqual([]);
+    expect(store.listDeliveries({ ticketId: 'T1', limit: 10 })).toEqual([]);
+    expect(store.listEvents('OPEN')).toHaveLength(1);
+    expect(store.listDeliveries({ ticketId: 'OPEN', limit: 10 })).toHaveLength(2);
+  });
+
+  it('starts counting again after a reopen, and not after a repeated event', () => {
+    now = resolvedAt + 10 * DAY;
+    worker.ingest('T1', undefined, [event('RESOLVED', resolvedAt)]);
+    now = resolvedAt + 80 * DAY;
+    worker.ingest('OPEN', undefined, [event('RESOLVED', now)]);
+    worker.ingest('OPEN', undefined, [event('REOPENED', now + 1)]);
+    now = resolvedAt + 91 * DAY;
+    worker.deleteOldTickets();
+    expect(store.getTicket('T1')).toBeUndefined();
+    now = resolvedAt + 300 * DAY;
+    worker.deleteOldTickets();
+    expect(store.getTicket('OPEN')).toBeDefined();
+
+    worker.ingest('OPEN', undefined, [event('RESOLVED', now)]);
+    now += 89 * DAY;
+    worker.deleteOldTickets();
+    expect(store.getTicket('OPEN')).toBeDefined();
+  });
+
+  it('keeps a ticket while a webhook is waiting to be sent', async () => {
+    respond = () => ({ ok: false, error: 'HTTP 500' });
+    now = resolvedAt + RETENTION + 1;
+    const [delivery] = store.listDeliveries({ ticketId: 'T1', limit: 1 });
+    const db = new DatabaseSync(dbPath);
+    db.prepare("UPDATE deliveries SET status = 'failed' WHERE id = ?").run(delivery!.id);
+    db.close();
+    store.retryDelivery(delivery!.id, now);
+    worker.deleteOldTickets();
+    expect(store.getTicket('T1')).toBeDefined();
+    respond = () => ({ ok: true });
+    await worker.deliverDue();
+    worker.deleteOldTickets();
+    expect(store.getTicket('T1')).toBeUndefined();
+  });
+
+  it('keeps everything when retention is off', () => {
+    store.close();
+    start();
+    now = resolvedAt + 10 * RETENTION;
+    expect(worker.deleteOldTickets()).toBe(false);
+    expect(store.getTicket('T1')).toBeDefined();
+  });
+});
+
 it('upgrades a version 1 database without reminding about old escalations', async () => {
   store.close();
   rmSync(dbPath, { force: true });
@@ -686,4 +764,18 @@ describe('loop', () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(runs).toBe(after);
   });
+});
+
+it('gives tickets resolved before an upgrade a full retention period', () => {
+  store.close();
+  rmSync(dbPath, { force: true });
+  const old = new DatabaseSync(dbPath);
+  old.exec(readFileSync(new URL('./worker-v1.sql', import.meta.url), 'utf8'));
+  old.exec('UPDATE tickets SET resolved = 1, next_check_at = NULL');
+  old.close();
+
+  const upgradedAt = Date.now();
+  store = new WorkerStore(dbPath);
+  expect(store.deleteResolvedTickets(upgradedAt - 1, 10)).toBe(0);
+  expect(store.deleteResolvedTickets(Date.now() + 1, 10)).toBe(1);
 });
