@@ -12,12 +12,17 @@ export * from './domain/types.js';
 export * from './domain/errors.js';
 export * from './domain/default-policies.js';
 export { BusinessClock } from './domain/business-clock.js';
+export { CompiledCalendar } from './domain/compiled-calendar.js';
+export type { CompiledDay } from './domain/compiled-calendar.js';
 export type { BusinessMinutesCalculation, BusinessSegment } from './domain/business-clock.js';
 export { SlaStateMachine } from './domain/sla-state-machine.js';
 export type { ReplayResult } from './domain/sla-state-machine.js';
 export { EscalationEngine } from './domain/escalation-engine.js';
+export type { PreparedPolicy } from './domain/escalation-engine.js';
 export { parseUtcIsoTimestamp, formatUtcIso } from './domain/timestamps.js';
 
+export { DEFAULT_REQUEST_LIMITS } from './application/request-limits.js';
+export type { RequestLimits } from './application/request-limits.js';
 export * from './application/schemas.js';
 export * from './application/response-schemas.js';
 export { EvaluateSlaUseCase } from './application/evaluate-sla.use-case.js';

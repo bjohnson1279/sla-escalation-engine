@@ -4,7 +4,8 @@ export type DomainErrorCode =
   | 'INVALID_POLICY'
   | 'INVALID_STATE_TRANSITION'
   | 'EVALUATION_INVARIANT'
-  | 'POLICY_NOT_FOUND';
+  | 'POLICY_NOT_FOUND'
+  | 'REQUEST_LIMIT_EXCEEDED';
 
 export class DomainError extends Error {
   public readonly code: DomainErrorCode;
@@ -54,6 +55,12 @@ export class InvalidStateTransitionError extends DomainError {
 export class EvaluationInvariantError extends DomainError {
   constructor(message: string, details?: Record<string, unknown>) {
     super('EVALUATION_INVARIANT', message, { httpStatus: 422, details });
+  }
+}
+
+export class RequestLimitError extends DomainError {
+  constructor(message: string, details?: Record<string, unknown>) {
+    super('REQUEST_LIMIT_EXCEEDED', message, { httpStatus: 422, details });
   }
 }
 

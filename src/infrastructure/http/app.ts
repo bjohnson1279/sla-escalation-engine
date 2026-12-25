@@ -5,6 +5,7 @@ import { z, ZodError, type ZodType } from 'zod';
 import { DiffSlaPoliciesUseCase } from '../../application/diff-sla-policies.use-case.js';
 import { EvaluateBatchSlaUseCase } from '../../application/evaluate-batch-sla.use-case.js';
 import { EvaluateSlaUseCase } from '../../application/evaluate-sla.use-case.js';
+import { DEFAULT_REQUEST_LIMITS, type RequestLimits } from '../../application/request-limits.js';
 import {
   DiffSlaPoliciesRequestSchema,
   EvaluateBatchSlaRequestSchema,
@@ -26,6 +27,8 @@ import type { SlaPolicyConfig } from '../../domain/types.js';
 export interface BuildAppOptions {
   policies?: readonly SlaPolicyConfig[];
   logger?: boolean;
+  /** Overrides for the default per-request work limits. */
+  limits?: Partial<RequestLimits>;
 }
 
 interface ProblemDetails {
@@ -64,14 +67,15 @@ const problemSchema = jsonSchema(ProblemDetailsSchema);
 const problemResponses = {
   400: { description: 'Validation error (RFC 7807)', ...problemSchema },
   404: { description: 'Policy not found (RFC 7807)', ...problemSchema },
-  422: { description: 'Domain invariant or state transition error (RFC 7807)', ...problemSchema },
+  422: { description: 'Domain invariant, state transition or request limit error (RFC 7807)', ...problemSchema },
 };
 
 export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyInstance> {
   const policies = options.policies ?? DEFAULT_POLICIES;
-  const evaluateUseCase = new EvaluateSlaUseCase(policies);
-  const batchUseCase = new EvaluateBatchSlaUseCase(policies);
-  const diffUseCase = new DiffSlaPoliciesUseCase(policies);
+  const limits: RequestLimits = { ...DEFAULT_REQUEST_LIMITS, ...options.limits };
+  const evaluateUseCase = new EvaluateSlaUseCase(policies, limits);
+  const batchUseCase = new EvaluateBatchSlaUseCase(policies, limits);
+  const diffUseCase = new DiffSlaPoliciesUseCase(policies, limits);
 
   const app = Fastify({
     logger: options.logger ?? false,
