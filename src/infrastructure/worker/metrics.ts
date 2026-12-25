@@ -4,12 +4,16 @@ import { DELIVERY_STATUSES, type WorkerStore } from './store.js';
 /** What happened to one attempt: delivered, to be retried, or given up on. */
 export type AttemptOutcome = 'delivered' | 'retry' | 'failed';
 
+/** The `target` label of webhooks sent to WEBHOOK_URL. */
+const DEFAULT_TARGET = '(default)';
+
 /** Register the worker's own metrics. Returns the function that counts delivery attempts. */
 export function registerWorkerMetrics(
   registry: Registry,
   store: WorkerStore,
+  destinations: readonly (string | null)[] = [null],
   now: () => number = Date.now,
-): (outcome: AttemptOutcome) => void {
+): (outcome: AttemptOutcome, target: string | null) => void {
   const registers = [registry];
   const secondsSince = (ms: number | null) => (ms === null ? 0 : Math.max(0, (now() - ms) / 1000));
 
@@ -53,12 +57,14 @@ export function registerWorkerMetrics(
 
   const attempts = new Counter({
     name: 'sla_worker_webhook_attempts_total',
-    help: 'Webhook delivery attempts since the process started, by outcome.',
-    labelNames: ['outcome'],
+    help: 'Webhook delivery attempts since the process started, by destination and outcome.',
+    labelNames: ['target', 'outcome'],
     registers,
   });
-  for (const outcome of ['delivered', 'retry', 'failed'] satisfies AttemptOutcome[]) {
-    attempts.inc({ outcome }, 0);
+  for (const target of destinations) {
+    for (const outcome of ['delivered', 'retry', 'failed'] satisfies AttemptOutcome[]) {
+      attempts.inc({ target: target ?? DEFAULT_TARGET, outcome }, 0);
+    }
   }
-  return (outcome) => attempts.inc({ outcome });
+  return (outcome, target) => attempts.inc({ target: target ?? DEFAULT_TARGET, outcome });
 }

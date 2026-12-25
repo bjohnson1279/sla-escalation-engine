@@ -6,18 +6,28 @@ import { EscalationEngine } from '../../domain/escalation-engine.js';
 import type { SlaPolicyConfig } from '../../domain/types.js';
 import { parseWebhookSecret } from './webhook.js';
 
+const WebhookUrlSchema = z.string().refine((value) => {
+  const url = URL.canParse(value) ? new URL(value) : null;
+  return url !== null && /^https?:$/.test(url.protocol) && !url.username && !url.password;
+}, 'must be an http(s) URL without a username or password');
+
+const WebhookSecretSchema = z.string().superRefine((value, ctx) => {
+  try {
+    parseWebhookSecret(value);
+  } catch (err) {
+    ctx.addIssue({ code: 'custom', message: (err as Error).message });
+  }
+});
+
+const TargetsSchema = z.record(
+  z.string().min(1),
+  z.strictObject({ url: WebhookUrlSchema, secret: WebhookSecretSchema }),
+);
+
 const EnvSchema = z.object({
-  WEBHOOK_URL: z.string().refine((value) => {
-    const url = URL.canParse(value) ? new URL(value) : null;
-    return url !== null && /^https?:$/.test(url.protocol) && !url.username && !url.password;
-  }, 'must be an http(s) URL without a username or password'),
-  WEBHOOK_SECRET: z.string().superRefine((value, ctx) => {
-    try {
-      parseWebhookSecret(value);
-    } catch (err) {
-      ctx.addIssue({ code: 'custom', message: (err as Error).message });
-    }
-  }),
+  WEBHOOK_URL: WebhookUrlSchema,
+  WEBHOOK_SECRET: WebhookSecretSchema,
+  WORKER_TARGETS_FILE: z.string().min(1).optional(),
   WORKER_API_TOKEN: z.string().min(24, 'must be at least 24 characters'),
   WORKER_DB_PATH: z.string().min(1).default('./data/worker.db'),
   WORKER_POLICIES_FILE: z.string().min(1).optional(),
@@ -37,10 +47,49 @@ export function loadConfig(env: NodeJS.ProcessEnv): WorkerConfig {
   const present = Object.fromEntries(Object.entries(env).filter(([, value]) => value !== ''));
   const result = EnvSchema.safeParse(present);
   if (!result.success) {
-    const problems = result.error.issues.map((i) => `  ${i.path.join('.')}: ${i.message}`);
-    throw new Error(`Invalid worker configuration:\n${problems.join('\n')}`);
+    throw new Error(`Invalid worker configuration:\n${listProblems(result.error)}`);
   }
   return result.data;
+}
+
+/** One line per problem, naming the field but never its value, which may be a secret. */
+function listProblems(error: z.ZodError): string {
+  return error.issues.map((i) => `  ${i.path.join('.')}: ${i.message}`).join('\n');
+}
+
+export type WebhookTarget = z.infer<typeof TargetsSchema>[string];
+
+/** Load the notify targets that have their own webhook from a JSON object, keyed by name. */
+export function loadTargets(path: string | undefined): ReadonlyMap<string, WebhookTarget> {
+  if (!path) {
+    return new Map();
+  }
+  const text = readFileSync(path, 'utf8');
+  let json: unknown;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    // The parser's own message quotes the file, which holds secrets.
+    throw new Error(`Invalid webhook targets in ${path}: not valid JSON.`);
+  }
+  const result = TargetsSchema.safeParse(json);
+  if (!result.success) {
+    throw new Error(`Invalid webhook targets in ${path}:\n${listProblems(result.error)}`);
+  }
+  return new Map(Object.entries(result.data));
+}
+
+/** Names that no milestone notifies, which usually means a typo. */
+export function findUnusedTargets(
+  names: Iterable<string>,
+  policies: readonly SlaPolicyConfig[],
+): string[] {
+  const used = new Set(
+    policies
+      .flatMap((p) => [...p.milestones, ...Object.values(p.priorityMilestones ?? {}).flat()])
+      .map((m) => m?.notifyTarget),
+  );
+  return [...names].filter((name) => !used.has(name));
 }
 
 /** Load policies from a JSON array, or use the built-in illustrative ones. */

@@ -358,17 +358,28 @@ export class WorkerStore {
   /**
    * Take due deliveries and hide them until the lease ends. If the process dies while
    * sending, they become due again, so a webhook can arrive twice but is never lost.
+   *
+   * Only those for `target` are taken. Null takes the rest: those whose notify target isn't
+   * in `ownTargets`, or that have none.
    */
-  public claimDeliveries(now: number, leaseMs: number, limit: number): Delivery[] {
+  public claimDeliveries(
+    now: number,
+    leaseMs: number,
+    limit: number,
+    target: string | null = null,
+    ownTargets: readonly string[] = [],
+  ): Delivery[] {
     return this.db
       .prepare(
-        `UPDATE deliveries SET attempts = attempts + 1, next_attempt_at = ?
+        `UPDATE deliveries SET attempts = attempts + 1, next_attempt_at = ?1
          WHERE id IN (
-           SELECT id FROM deliveries WHERE status = 'pending' AND next_attempt_at <= ?
-           ORDER BY next_attempt_at LIMIT ?)
+           SELECT id FROM deliveries WHERE status = 'pending' AND next_attempt_at <= ?2
+             AND (SELECT value FROM json_each(?4)
+                  WHERE value = json_extract(payload, '$.data.milestone.notifyTarget')) IS ?5
+           ORDER BY next_attempt_at LIMIT ?3)
          RETURNING ${DELIVERY_COLUMNS}`,
       )
-      .all(now + leaseMs, now, limit) as unknown as Delivery[];
+      .all(now + leaseMs, now, limit, JSON.stringify(ownTargets), target) as unknown as Delivery[];
   }
 
   public markDelivered(id: string, now: number): void {

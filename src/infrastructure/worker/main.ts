@@ -3,7 +3,7 @@ import Fastify from 'fastify';
 import { EvaluateSlaUseCase } from '../../application/evaluate-sla.use-case.js';
 import { createMetricsRegistry } from '../http/metrics.js';
 import { registerWorkerApi } from './api.js';
-import { loadConfig, loadPolicies } from './config.js';
+import { findUnusedTargets, loadConfig, loadPolicies, loadTargets, type WebhookTarget } from './config.js';
 import { EscalationWorker } from './escalation-worker.js';
 import { startLoop } from './loop.js';
 import { registerWorkerMetrics } from './metrics.js';
@@ -15,15 +15,23 @@ const CLEANUP_INTERVAL_MS = 3_600_000;
 
 async function main(): Promise<void> {
   const config = loadConfig(process.env);
-  const engine = new EvaluateSlaUseCase(loadPolicies(config.WORKER_POLICIES_FILE));
+  const policies = loadPolicies(config.WORKER_POLICIES_FILE);
+  const targets = loadTargets(config.WORKER_TARGETS_FILE);
+  const engine = new EvaluateSlaUseCase(policies);
   const store = new WorkerStore(config.WORKER_DB_PATH);
   const app = Fastify({ logger: true });
   const registry = createMetricsRegistry();
+  const unused = findUnusedTargets(targets.keys(), policies);
+  if (unused.length > 0) {
+    app.log.warn({ targets: unused }, 'No policy notifies these webhook targets');
+  }
+  const sender = ({ url, secret }: WebhookTarget) =>
+    createWebhookSender({ url, secret, timeoutMs: WEBHOOK_TIMEOUT_MS });
   const worker = new EscalationWorker({
     store,
     engine,
     logger: app.log,
-    onAttempt: registerWorkerMetrics(registry, store),
+    onAttempt: registerWorkerMetrics(registry, store, [null, ...targets.keys()]),
     maxLateMs: config.WORKER_MAX_LATE_HOURS * 3_600_000,
     ...(config.WORKER_REMINDER_MINUTES > 0 && {
       reminders: {
@@ -34,11 +42,8 @@ async function main(): Promise<void> {
     ...(config.WORKER_RETENTION_DAYS > 0 && {
       retentionMs: config.WORKER_RETENTION_DAYS * 86_400_000,
     }),
-    send: createWebhookSender({
-      url: config.WEBHOOK_URL,
-      secret: config.WEBHOOK_SECRET,
-      timeoutMs: WEBHOOK_TIMEOUT_MS,
-    }),
+    send: sender({ url: config.WEBHOOK_URL, secret: config.WEBHOOK_SECRET }),
+    targets: new Map([...targets].map(([name, target]) => [name, sender(target)])),
   });
   registerWorkerApi(app, { worker, store, apiToken: config.WORKER_API_TOKEN, registry });
 
@@ -46,16 +51,18 @@ async function main(): Promise<void> {
   store.scheduleAllOpenTickets(Date.now());
   await app.listen({ host: config.WORKER_HOST, port: config.WORKER_PORT });
 
-  // Separate loops, so a slow receiver never delays checking tickets.
+  // Separate loops, so a slow receiver never delays checking tickets or other receivers.
   const stopChecks = startLoop(
     () => worker.checkDueTickets(),
     config.WORKER_POLL_MS,
     (err) => app.log.error({ err }, 'Checking tickets failed'),
   );
-  const stopDeliveries = startLoop(
-    () => worker.deliverDue(),
-    config.WORKER_POLL_MS,
-    (err) => app.log.error({ err }, 'Delivering webhooks failed'),
+  const stopDeliveries = worker.destinations().map((target) =>
+    startLoop(
+      () => worker.deliverDue(target),
+      config.WORKER_POLL_MS,
+      (err) => app.log.error({ err, target }, 'Delivering webhooks failed'),
+    ),
   );
 
   const stopCleanup = startLoop(
@@ -70,7 +77,7 @@ async function main(): Promise<void> {
       return;
     }
     stopping = true;
-    await Promise.all([app.close(), stopChecks(), stopDeliveries(), stopCleanup()]);
+    await Promise.all([app.close(), stopChecks(), stopCleanup(), ...stopDeliveries.map((stop) => stop())]);
     store.close();
   };
   process.on('SIGTERM', () => void shutdown());
