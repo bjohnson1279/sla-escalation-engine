@@ -9,6 +9,10 @@ services:
       NODE_ENV: production
       PORT: "3000"
       HOST: "0.0.0.0"
+      API_KEYS: ${API_KEYS:-}
+      API_AUTH: ${API_AUTH:-}
+      RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-}
+      BULK_RATE_LIMIT_PER_MINUTE: ${BULK_RATE_LIMIT_PER_MINUTE:-}
     healthcheck:
       test:
         [

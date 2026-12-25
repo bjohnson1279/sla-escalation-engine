@@ -114,6 +114,30 @@ List one-off closures in `holidays`, and yearly ones in `holidayRules` so a cale
 - `POST /api/v1/sla/diff`
 - `GET /docs` (Swagger UI, with request and response schemas generated from the Zod definitions)
 
+#### Authentication
+
+The server won't start without API keys. Give each caller its own, as `name:key` pairs with keys of at least 24 characters:
+
+```bash
+KEY="$(openssl rand -hex 32)"
+API_KEYS="helpdesk:$KEY" npm start
+
+curl http://127.0.0.1:3000/api/v1/policies -H "authorization: Bearer $KEY"
+```
+
+A missing or unknown key gets a 401. To replace a key without downtime, list the old and new ones under the same name (`helpdesk:old,helpdesk:new`), move the caller over, then drop the old one. Changes need a restart. Both `/health` endpoints and `/docs` stay open; they show nothing about tickets.
+
+For local use, `API_AUTH=off npm start` runs without keys. The server speaks plain HTTP, so put TLS in front of it before exposing it. When embedding, pass `apiKeys` to `buildApp`; without it the API is open.
+
+#### Rate limits
+
+| Variable | Default | |
+| --- | --- | --- |
+| `RATE_LIMIT_PER_MINUTE` | 300 | Requests per caller, per route |
+| `BULK_RATE_LIMIT_PER_MINUTE` | 30 | The same for `/sla/batch` and `/sla/diff` |
+
+Callers are counted by key name, and requests without a valid key by IP address. Going over returns a 429 with a `retry-after` header. Counts are in memory, so several instances each allow the full limit. Behind a proxy, all callers without a valid key share the proxy's address.
+
 #### Request limits
 
 Evaluation is synchronous, so the API and MCP server cap the work in one request. Going over returns a 422 with code `REQUEST_LIMIT_EXCEEDED`; in a batch or diff, a single over-long ticket fails on its own.
@@ -192,7 +216,7 @@ Run one worker per database. Storage is SQLite through Node's built-in `node:sql
 ### Docker
 
 ```bash
-docker compose up --build
+API_KEYS="helpdesk:$(openssl rand -hex 32)" docker compose up --build
 # Optional read-only MCP stdio container:
 docker compose --profile mcp run --rm -i mcp
 # Optional escalation worker (set the three variables above first):

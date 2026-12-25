@@ -1,3 +1,4 @@
+import { STATUS_CODES } from 'node:http';
 import type { FastifyInstance } from 'fastify';
 import { ZodError } from 'zod';
 import { DomainError } from '../../domain/errors.js';
@@ -50,13 +51,17 @@ export function registerProblemHandler(app: FastifyInstance): void {
 
     const fastifyErr = error as { statusCode?: number; message?: string; code?: string };
     const status = fastifyErr.statusCode && fastifyErr.statusCode >= 400 ? fastifyErr.statusCode : 500;
+    if (status >= 500) {
+      // The message can describe internals, so it goes to the log and not to the caller.
+      request.log.error({ err: error }, 'Request failed');
+    }
     return sendProblem(reply, {
       type: 'https://sla-escalation-engine.local/problems/request-error',
-      title: status === 400 ? 'Bad Request' : 'Internal Server Error',
+      title: STATUS_CODES[status] ?? 'Error',
       status,
-      detail: fastifyErr.message ?? 'Unexpected server error.',
+      detail: (status < 500 && fastifyErr.message) || 'Unexpected server error.',
       instance: request.url,
-      code: fastifyErr.code ?? (status === 400 ? 'BAD_REQUEST' : 'INTERNAL_ERROR'),
+      code: status >= 500 ? 'INTERNAL_ERROR' : (fastifyErr.code ?? 'BAD_REQUEST'),
     });
   });
 }
