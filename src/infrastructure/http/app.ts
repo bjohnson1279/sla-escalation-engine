@@ -23,13 +23,19 @@ import {
 import { DEFAULT_POLICIES } from '../../domain/default-policies.js';
 import { EscalationEngine } from '../../domain/escalation-engine.js';
 import type { SlaPolicyConfig } from '../../domain/types.js';
+import { createClientIdentifier, requireApiKey, type ApiKey } from './auth.js';
 import { registerProblemHandler } from './problem-details.js';
+import { DEFAULT_RATE_LIMITS, registerRateLimit, type RateLimits } from './rate-limit.js';
 
 export interface BuildAppOptions {
   policies?: readonly SlaPolicyConfig[];
   logger?: boolean;
   /** Overrides for the default per-request work limits. */
   limits?: Partial<RequestLimits>;
+  /** Callers allowed to use the API. Without it, the API is open to anyone who can reach it. */
+  apiKeys?: readonly ApiKey[];
+  /** Overrides for the default requests per minute. */
+  rateLimits?: Partial<RateLimits>;
 }
 
 /**
@@ -64,7 +70,12 @@ function jsonSchemaWithTickets(schema: ZodType): Record<string, unknown> {
 }
 
 const problemSchema = jsonSchema(ProblemDetailsSchema);
+const accessResponses = {
+  401: { description: 'Missing or unknown API key (RFC 7807)', ...problemSchema },
+  429: { description: 'Rate limit exceeded; see the retry-after header (RFC 7807)', ...problemSchema },
+};
 const problemResponses = {
+  ...accessResponses,
   400: { description: 'Validation error (RFC 7807)', ...problemSchema },
   404: { description: 'Policy not found (RFC 7807)', ...problemSchema },
   422: { description: 'Domain invariant, state transition or request limit error (RFC 7807)', ...problemSchema },
@@ -77,6 +88,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   const batchUseCase = new EvaluateBatchSlaUseCase(policies, limits);
   const diffUseCase = new DiffSlaPoliciesUseCase(policies, limits);
 
+  const rateLimits: RateLimits = { ...DEFAULT_RATE_LIMITS, ...options.rateLimits };
+  const identifyClient = createClientIdentifier(options.apiKeys ?? []);
+
   const app = Fastify({
     logger: options.logger ?? false,
   });
@@ -85,6 +99,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   // handlers, and responses are serialized as-is so no fields are silently stripped.
   app.setValidatorCompiler(() => () => true);
   app.setSerializerCompiler(() => (data) => JSON.stringify(data));
+
+  registerProblemHandler(app);
+  await registerRateLimit(app, rateLimits, identifyClient);
 
   await app.register(swagger, {
     openapi: {
@@ -99,6 +116,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         { name: 'System', description: 'Service health and policy discovery' },
         { name: 'SLA', description: 'Stateless SLA evaluation, batch evaluation, and policy diffing' },
       ],
+      ...(options.apiKeys && {
+        components: { securitySchemes: { apiKey: { type: 'http', scheme: 'bearer' } } },
+        security: [{ apiKey: [] }],
+      }),
     },
   });
 
@@ -109,8 +130,6 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       deepLinking: true,
     },
   });
-
-  registerProblemHandler(app);
 
   const healthPayload = () => ({
     status: 'ok',
@@ -123,8 +142,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   app.get(
     '/health',
     {
+      config: { rateLimit: false },
       schema: {
         tags: ['System'],
+        security: [],
         summary: 'Root health check endpoint',
         response: { 200: { description: 'Service is healthy', ...jsonSchema(HealthResponseSchema) } },
       },
@@ -134,11 +155,17 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
 
   app.register(
     async (api) => {
+      if (options.apiKeys) {
+        requireApiKey(api, identifyClient);
+      }
+
       api.get(
         '/health',
         {
+          config: { public: true, rateLimit: false },
           schema: {
             tags: ['System'],
+            security: [],
             summary: 'API v1 health check endpoint',
             response: {
               200: { description: 'Service is healthy', ...jsonSchema(HealthResponseSchema) },
@@ -159,6 +186,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
                 description: 'Available policies',
                 ...jsonSchema(ListPoliciesResponseSchema),
               },
+              ...accessResponses,
             },
           },
         },
@@ -195,6 +223,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       api.post(
         '/sla/batch',
         {
+          config: { rateLimit: { max: rateLimits.bulkPerMinute } },
           schema: {
             tags: ['SLA'],
             summary: 'Evaluate a batch of tickets with isolated per-ticket validation and domain errors',
@@ -217,6 +246,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       api.post(
         '/sla/diff',
         {
+          config: { rateLimit: { max: rateLimits.bulkPerMinute } },
           schema: {
             tags: ['SLA'],
             summary: 'Replay historical tickets against baseline and candidate SLA policies',

@@ -1,7 +1,7 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { TicketEventSchema } from '../../application/schemas.js';
+import { createClientIdentifier, requireApiKey } from '../http/auth.js';
 import { registerProblemHandler, sendProblem } from '../http/problem-details.js';
 import type { EscalationWorker } from './escalation-worker.js';
 import { DELIVERY_STATUSES, type Delivery, type WorkerStore } from './store.js';
@@ -44,13 +44,10 @@ function presentDelivery(delivery: Delivery) {
   };
 }
 
-const digest = (value: string): Buffer => createHash('sha256').update(value).digest();
-
 /** Register the worker's routes on a Fastify instance. Everything but /health needs the token. */
 export function registerWorkerApi(app: FastifyInstance, options: WorkerApiOptions): void {
   const { worker, store } = options;
   const now = options.now ?? Date.now;
-  const expectedAuth = digest(`Bearer ${options.apiToken}`);
 
   registerProblemHandler(app);
 
@@ -58,18 +55,7 @@ export function registerWorkerApi(app: FastifyInstance, options: WorkerApiOption
 
   void app.register(
     async (api) => {
-      api.addHook('onRequest', async (request, reply) => {
-        if (!timingSafeEqual(digest(request.headers.authorization ?? ''), expectedAuth)) {
-          return sendProblem(reply, {
-            type: 'https://sla-escalation-engine.local/problems/unauthorized',
-            title: 'Unauthorized',
-            status: 401,
-            detail: 'A valid bearer token is required.',
-            instance: request.url,
-            code: 'UNAUTHORIZED',
-          });
-        }
-      });
+      requireApiKey(api, createClientIdentifier([{ name: 'worker', key: options.apiToken }]));
 
       const notFound = (reply: Parameters<typeof sendProblem>[0], instance: string, what: string) =>
         sendProblem(reply, {

@@ -1,9 +1,19 @@
 import { buildApp } from './app.js';
+import { loadServerConfig, type ServerConfig } from './config.js';
 
-const port = Number(process.env.PORT ?? 3000);
-const host = process.env.HOST ?? '0.0.0.0';
+let config: ServerConfig;
+try {
+  config = loadServerConfig(process.env);
+} catch (err) {
+  console.error((err as Error).message);
+  process.exit(1);
+}
 
-const app = await buildApp({ logger: true });
+const { host, port, apiKeys, rateLimits } = config;
+const app = await buildApp({ logger: true, apiKeys, rateLimits });
+if (!apiKeys) {
+  app.log.warn('API_AUTH is off: anyone who can reach this server can use it');
+}
 
 try {
   await app.listen({ port, host });
