@@ -29,6 +29,7 @@ export const AuditEntrySchema = z
       'EVENT_DEDUPLICATED',
       'EVENT_REORDERED',
       'EVENT_IGNORED',
+      'RESOLUTION_CLOCK_RESET',
       'BUSINESS_WINDOW_ROLLOVER',
       'ELAPSED_BUSINESS_MINUTES',
       'PAUSE_EXCLUSION',
@@ -62,6 +63,7 @@ export const MetricClockStateSchema = z
     running: z.boolean(),
     stopped: z.boolean(),
     pauseBehavior: z.enum(['PAUSE', 'CONTINUE']),
+    targetPriority: z.string().nullable(),
     elapsedBusinessMinutes: z.number(),
   })
   .strict();
@@ -90,6 +92,7 @@ export const SlaEvaluationSchema = z
     ticketId: z.string(),
     evaluatedAtUtc: z.string(),
     currentState: z.enum(['NEW', 'OPEN', 'PAUSED', 'RESOLVED']),
+    currentPriority: z.string().nullable(),
     openedAtUtc: z.string(),
     firstResponseAtUtc: z.string().nullable(),
     resolvedAtUtc: z.string().nullable(),

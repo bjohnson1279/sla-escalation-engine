@@ -6,7 +6,7 @@ Pure, deterministic, stateless SLA and business-hours escalation engine built wi
 
 - **`src/domain/`**: Zero I/O, timer, HTTP, database, or filesystem imports.
   - `BusinessClock`: Exact business-minute calculations across IANA timezones (`luxon`), DST spring-forward/fall-back transitions, per-weekday windows, and holiday/blackout dates.
-  - `SlaStateMachine`: Ticket lifecycle transition validation in timestamp order (`OPENED`, `ASSIGNED`, `PAUSED`, `RESUMED`, `FIRST_RESPONSE`, `RESOLVED`, `REOPENED`), explicit UTC ISO-8601 enforcement (rejects offset-less strings), and idempotent `eventKey` deduplication.
+  - `SlaStateMachine`: Ticket lifecycle transition validation in timestamp order (`OPENED`, `ASSIGNED`, `PAUSED`, `RESUMED`, `FIRST_RESPONSE`, `RESOLVED`, `REOPENED`, `PRIORITY_CHANGED`), explicit UTC ISO-8601 enforcement (rejects offset-less strings), and idempotent `eventKey` deduplication.
   - `EscalationEngine`: Data-driven multi-tier warning/breach evaluation, itemized `AuditEntry[]` traces, SHA-256 `evaluationId` & `policyDigest`, and retroactive policy `diff()`.
 - **`src/application/`**: Use cases (`EvaluateSlaUseCase`, `EvaluateBatchSlaUseCase`, `DiffSlaPoliciesUseCase`) and Zod schemas.
 - **`src/infrastructure/http/`**: Fastify REST API with `@fastify/swagger` + `@fastify/swagger-ui` (`/docs`) and RFC 7807 (`application/problem+json`) error responses (`400` validation, `422` domain invariant/transition errors).
@@ -60,6 +60,32 @@ By default a `PAUSED` ticket stops both the first-response and resolution clocks
 
 Metrics left out default to `PAUSE`, so existing policies keep their behavior and digest. A `FIRST_RESPONSE` event is accepted while a ticket is paused.
 
+### Priorities
+
+A policy can set different milestones per priority in `priorityMilestones`. Tickets without a priority use `milestones`.
+
+```json
+{
+  "milestones": [{ "id": "res-breach", "name": "Resolution (8h)", "metric": "RESOLUTION", "severity": "BREACH", "thresholdBusinessMinutes": 480, "escalationTier": 2 }],
+  "priorityMilestones": {
+    "P1": [{ "id": "res-breach", "name": "P1 resolution (2h)", "metric": "RESOLUTION", "severity": "BREACH", "thresholdBusinessMinutes": 120, "escalationTier": 3 }]
+  }
+}
+```
+
+Set the starting `priority` on the `OPENED` event and change it with a `PRIORITY_CHANGED` event.
+
+- New targets count from when the clock started, not from the change, so raising a priority can breach immediately. `triggeredAtUtc` is then the time of the change.
+- A metric that has already stopped keeps the priority it stopped under. Raising the priority after a first response does not re-judge that response. `metricClocks[].targetPriority` shows which one applies.
+- Lowering a priority applies the longer targets, so a breach of the earlier, shorter ones is no longer reported.
+- A priority the policy doesn't define is rejected with a 422. If the policy has no `priorityMilestones`, priorities are recorded but change nothing.
+
+The calendar and pause settings are the same for every priority in a policy.
+
+### Reopened tickets
+
+By default the resolution clock continues from where it stopped. Set `"reopenBehavior": "RESET"` to restart it from zero on each `REOPENED`; the earlier cycle's resolution milestones are then no longer reported. The first-response clock never restarts.
+
 ### Holidays and special hours
 
 List one-off closures in `holidays`, and yearly ones in `holidayRules` so a calendar never runs out of dates. `specialHours` replaces the hours of a single date, for example an early close:
@@ -96,7 +122,7 @@ Evaluation is synchronous, so the API and MCP server cap the work in one request
 | `maxTickets` per batch or diff | 1,000 |
 | `maxTicketSpanDays` from first event to `asOfUtc` | 3,660 |
 | `maxTotalTicketDays` over all tickets | 100,000 |
-| `maxMilestones` per inline policy | 100 |
+| `maxMilestones` per inline policy, over all priorities | 100 |
 | `maxHolidayRules` per inline policy | 100 |
 | `maxWindowsPerDay` per inline policy | 24 |
 
