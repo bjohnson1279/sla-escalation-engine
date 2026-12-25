@@ -66,7 +66,7 @@ function describeFetchError(err: unknown): string {
     return String(err);
   }
   // fetch reports "fetch failed" and keeps the useful part (e.g. ECONNREFUSED) in the cause.
-  const cause = err.cause as { code?: unknown; message?: unknown } | undefined;
+  const cause = err.cause as { code?: string; message?: string } | undefined;
   const detail = cause?.code ?? cause?.message;
-  return detail ? `${err.message}: ${String(detail)}` : err.message;
+  return detail ? `${err.message}: ${detail}` : err.message;
 }

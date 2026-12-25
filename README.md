@@ -18,7 +18,8 @@ Pure, deterministic, stateless SLA and business-hours escalation engine built wi
 ```bash
 npm install
 npm run typecheck
-npm test
+npm run lint
+npm test                # or npm run test:coverage, which CI uses
 npm run build
 ```
 

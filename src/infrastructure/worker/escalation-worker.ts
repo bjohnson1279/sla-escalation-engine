@@ -165,10 +165,8 @@ export class EscalationWorker {
     });
 
     // The last reopen that reset the resolution clock, if any: its milestones can trigger again.
-    const resolutionCycle = String(
-      evaluation.auditTrace.filter((a) => a.type === 'RESOLUTION_CLOCK_RESET').at(-1)?.details
-        ?.eventKey ?? '',
-    );
+    const lastReset = evaluation.auditTrace.filter((a) => a.type === 'RESOLUTION_CLOCK_RESET').at(-1);
+    const resolutionCycle = (lastReset?.details?.eventKey as string | undefined) ?? '';
     const currentKeys = new Set<string>();
     for (const milestone of evaluation.triggeredMilestones) {
       const cycle = milestone.metric === 'RESOLUTION' ? resolutionCycle : '';

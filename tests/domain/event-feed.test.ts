@@ -29,8 +29,8 @@ describe('event feed handling', () => {
   it('gives the same result for any delivery order and records what was moved', () => {
     const inOrder = evaluate([OPENED, RESPONSE, PAUSED, RESUMED]);
     const shuffled = [RESUMED, PAUSED, OPENED, RESPONSE];
-    const { evaluationId, auditTrace, ...result } = evaluate(shuffled);
-    const { evaluationId: _id, auditTrace: _trace, ...expected } = inOrder;
+    const { evaluationId: _id1, auditTrace: _trace1, ...result } = evaluate(shuffled);
+    const { evaluationId: _id2, auditTrace: _trace2, ...expected } = inOrder;
 
     expect(result).toEqual(expected);
     expect(result.resolutionElapsedBusinessMinutes).toBe(180);
