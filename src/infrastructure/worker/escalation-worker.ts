@@ -2,6 +2,7 @@ import type { EvaluateSlaUseCase } from '../../application/evaluate-sla.use-case
 import { DEFAULT_REQUEST_LIMITS, assertTicketSpan } from '../../application/request-limits.js';
 import { EvaluationInvariantError } from '../../domain/errors.js';
 import type { SlaEvaluation, TicketEvent, TriggeredMilestone } from '../../domain/types.js';
+import type { AttemptOutcome } from './metrics.js';
 import type { WorkerStore } from './store.js';
 import type { WebhookSender } from './webhook.js';
 
@@ -47,6 +48,8 @@ export interface EscalationWorkerOptions {
   /** Milestones that triggered longer ago than this when first noticed are not sent. */
   maxLateMs: number;
   now?: () => number;
+  /** Called after each delivery attempt, for metrics. */
+  onAttempt?: (outcome: AttemptOutcome) => void;
 }
 
 /**
@@ -126,7 +129,7 @@ export class EscalationWorker {
 
   /** Send due webhooks. Returns true when more may be waiting. */
   public async deliverDue(): Promise<boolean> {
-    const { store, send, logger } = this.options;
+    const { store, send, logger, onAttempt } = this.options;
     const claimed = store.claimDeliveries(this.now(), DELIVERY_LEASE_MS, DELIVERY_BATCH);
 
     await Promise.all(
@@ -135,12 +138,14 @@ export class EscalationWorker {
         const details = { deliveryId: id, ticketId, milestoneId, attempts };
         if (result.ok) {
           store.markDelivered(id, this.now());
+          onAttempt?.('delivered');
           logger.info(details, 'Webhook delivered');
           return;
         }
         const delay = RETRY_DELAYS_MS[attempts - 1];
         const retryAt = delay === undefined ? null : this.now() + delay;
         store.markAttemptFailed(id, result.error, retryAt);
+        onAttempt?.(retryAt === null ? 'failed' : 'retry');
         if (retryAt === null) {
           logger.error({ ...details, error: result.error }, 'Webhook failed; giving up');
         } else {

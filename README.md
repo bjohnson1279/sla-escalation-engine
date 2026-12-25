@@ -113,6 +113,7 @@ List one-off closures in `holidays`, and yearly ones in `holidayRules` so a cale
 - `POST /api/v1/sla/evaluate`
 - `POST /api/v1/sla/batch`
 - `POST /api/v1/sla/diff`
+- `GET /metrics` (Prometheus format)
 - `GET /docs` (Swagger UI, with request and response schemas generated from the Zod definitions)
 
 #### Authentication
@@ -175,6 +176,7 @@ curl -X POST http://127.0.0.1:3100/api/v1/tickets/TKT-1001/events \
 | `GET /api/v1/tickets/:ticketId` | Current evaluation, next check time and deliveries |
 | `GET /api/v1/deliveries?status=failed` | Deliveries, newest first. Also filters by `ticketId`; `limit` defaults to 100 |
 | `POST /api/v1/deliveries/:id/retry` | Send a `failed` or `skipped` delivery again |
+| `GET /metrics` | See [Metrics](#metrics) |
 | `GET /health` | No token needed |
 
 If a batch of events makes no sense for the ticket, for example `RESUMED` arriving before its `PAUSED`, the whole batch is rejected with a 422 and nothing is stored. Send it again once the missing event has been delivered.
@@ -213,6 +215,27 @@ If a batch of events makes no sense for the ticket, for example `RESUMED` arrivi
 | `WORKER_MAX_LATE_HOURS` | `24` | Age after which a newly noticed milestone is `skipped` |
 
 Run one worker per database. Storage is SQLite through Node's built-in `node:sqlite`, which needs Node 22.13 or later and prints an experimental warning on Node 22. Resolved tickets and old deliveries are kept until you delete them.
+
+### Metrics
+
+The API and the worker both serve `GET /metrics` in the Prometheus text format. It needs the same bearer token as their other endpoints:
+
+```yaml
+scrape_configs:
+  - job_name: sla-api
+    authorization: { credentials_file: /etc/prometheus/sla-api-key }
+    static_configs: [{ targets: ['sla-api:3000'] }]
+```
+
+Both report `http_request_duration_seconds` (labels `method`, `route` and `status_code`) and Node's process metrics, such as `nodejs_eventloop_lag_p99_seconds`. No ticket IDs or caller names appear in any of them. The worker adds:
+
+| Metric | Alert when |
+| --- | --- |
+| `sla_worker_deliveries{status}` | `status="failed"` rises: those webhooks won't be sent unless retried by hand |
+| `sla_worker_oldest_pending_delivery_age_seconds` | it keeps growing: the receiver is down |
+| `sla_worker_check_lag_seconds` | it stays above a few seconds: escalations are late |
+| `sla_worker_ticket_errors` | it is above 0: those tickets are not being checked, often because their policy was removed |
+| `sla_worker_webhook_attempts_total{outcome}` | the share of `retry` is high |
 
 ### Docker
 

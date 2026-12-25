@@ -24,6 +24,7 @@ import { DEFAULT_POLICIES } from '../../domain/default-policies.js';
 import { EscalationEngine } from '../../domain/escalation-engine.js';
 import type { SlaPolicyConfig } from '../../domain/types.js';
 import { createClientIdentifier, requireApiKey, type ApiKey } from './auth.js';
+import { createMetricsRegistry, recordHttpMetrics, serveMetrics } from './metrics.js';
 import { registerProblemHandler } from './problem-details.js';
 import { DEFAULT_RATE_LIMITS, registerRateLimit, type RateLimits } from './rate-limit.js';
 
@@ -100,7 +101,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   app.setValidatorCompiler(() => () => true);
   app.setSerializerCompiler(() => (data) => JSON.stringify(data));
 
+  const registry = createMetricsRegistry();
   registerProblemHandler(app);
+  recordHttpMetrics(app, registry);
   await registerRateLimit(app, rateLimits, identifyClient);
 
   await app.register(swagger, {
@@ -152,6 +155,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     },
     async () => healthPayload(),
   );
+
+  app.register(async (scope) => {
+    if (options.apiKeys) {
+      requireApiKey(scope, identifyClient);
+    }
+    serveMetrics(scope, registry);
+  });
 
   app.register(
     async (api) => {

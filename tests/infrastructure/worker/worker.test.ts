@@ -19,6 +19,8 @@ import {
   RETRY_DELAYS_MS,
 } from '../../../src/infrastructure/worker/escalation-worker.js';
 import { startLoop } from '../../../src/infrastructure/worker/loop.js';
+import { createMetricsRegistry } from '../../../src/infrastructure/http/metrics.js';
+import { registerWorkerMetrics } from '../../../src/infrastructure/worker/metrics.js';
 import { WorkerStore } from '../../../src/infrastructure/worker/store.js';
 import {
   createWebhookSender,
@@ -56,14 +58,17 @@ let sent: { id: string; body: any }[];
 let respond: () => SendResult;
 let store: WorkerStore;
 let worker: EscalationWorker;
+let registry: ReturnType<typeof createMetricsRegistry>;
 
 const event = (type: string, atMs: number, extra: object = {}): TicketEvent =>
   ({ eventKey: `${type}-${atMs}`, type, timestamp: new Date(atMs).toISOString(), ...extra }) as TicketEvent;
 
 function start(policies: readonly SlaPolicyConfig[] = [...DEFAULT_POLICIES, RESET_POLICY, PRIORITY_POLICY]) {
   store = new WorkerStore(dbPath);
+  registry = createMetricsRegistry();
   worker = new EscalationWorker({
     store,
+    onAttempt: registerWorkerMetrics(registry, store, () => now),
     engine: new EvaluateSlaUseCase(policies),
     logger: { info() {}, warn() {}, error() {} },
     maxLateMs: 24 * HOUR,
@@ -347,7 +352,7 @@ describe('webhook sender', () => {
 
 describe('worker API', () => {
   const authorization = `Bearer ${TOKEN}`;
-  const api = () => buildWorkerApi({ worker, store, apiToken: TOKEN, now: () => now });
+  const api = () => buildWorkerApi({ worker, store, apiToken: TOKEN, registry, now: () => now });
 
   it('requires the token everywhere but /health', async () => {
     const app = api();
@@ -400,6 +405,45 @@ describe('worker API', () => {
       headers: { authorization },
     });
     expect(pending.json()).toEqual({ deliveries: [] });
+  });
+
+  it('reports what needs attention at /metrics, to callers with the token', async () => {
+    const app = api();
+    expect((await app.inject('/metrics')).statusCode).toBe(401);
+    const scrape = async () => {
+      const res = await app.inject({ url: '/metrics', headers: { authorization } });
+      expect(res.headers['content-type']).toContain('text/plain');
+      return res.body;
+    };
+    const idle = await scrape();
+    expect(idle).toContain('sla_worker_deliveries{status="failed"} 0');
+    expect(idle).toContain('sla_worker_oldest_pending_delivery_age_seconds 0');
+    expect(idle).toContain('sla_worker_check_lag_seconds 0');
+
+    worker.ingest('T1', POLICY, [event('OPENED', OPENED_AT)]);
+    worker.ingest('T2', POLICY, [event('OPENED', OPENED_AT)]);
+    store.recordTicketError('T2', 'boom');
+    now = OPENED_AT + HOUR + 7_000;
+    expect(await scrape()).toContain('sla_worker_check_lag_seconds 7');
+
+    respond = () => ({ ok: false, error: 'HTTP 500' });
+    await runAt(now);
+    now += 3_000;
+    const failing = await scrape();
+    expect(failing).toContain('sla_worker_check_lag_seconds 0');
+    expect(failing).toContain('sla_worker_ticket_errors 1');
+    expect(failing).toContain('sla_worker_deliveries{status="pending"} 1');
+    expect(failing).toContain('sla_worker_oldest_pending_delivery_age_seconds 3');
+    expect(failing).toContain('sla_worker_webhook_attempts_total{outcome="retry"} 1');
+
+    respond = () => ({ ok: true });
+    await runAt(now + 5_000);
+    await app.inject({ url: '/api/v1/tickets/T1', headers: { authorization } });
+    const recovered = await scrape();
+    expect(recovered).toContain('sla_worker_deliveries{status="delivered"} 1');
+    expect(recovered).toContain('sla_worker_webhook_attempts_total{outcome="delivered"} 1');
+    expect(recovered).toContain('route="/api/v1/tickets/:ticketId",status_code="200"');
+    expect(recovered).not.toContain('T1');
   });
 
   it('answers bad requests with problem details', async () => {

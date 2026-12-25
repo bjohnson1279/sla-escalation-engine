@@ -1,7 +1,9 @@
 import Fastify, { type FastifyInstance } from 'fastify';
+import type { Registry } from 'prom-client';
 import { z } from 'zod';
 import { TicketEventSchema } from '../../application/schemas.js';
 import { createClientIdentifier, requireApiKey } from '../http/auth.js';
+import { recordHttpMetrics, serveMetrics } from '../http/metrics.js';
 import { registerProblemHandler, sendProblem } from '../http/problem-details.js';
 import type { EscalationWorker } from './escalation-worker.js';
 import { DELIVERY_STATUSES, type Delivery, type WorkerStore } from './store.js';
@@ -24,6 +26,7 @@ export interface WorkerApiOptions {
   worker: EscalationWorker;
   store: WorkerStore;
   apiToken: string;
+  registry: Registry;
   now?: () => number;
 }
 
@@ -49,13 +52,21 @@ export function registerWorkerApi(app: FastifyInstance, options: WorkerApiOption
   const { worker, store } = options;
   const now = options.now ?? Date.now;
 
+  const authenticate = createClientIdentifier([{ name: 'worker', key: options.apiToken }]);
+
   registerProblemHandler(app);
+  recordHttpMetrics(app, options.registry);
 
   app.get('/health', async () => ({ status: 'ok', service: 'sla-escalation-worker' }));
 
+  void app.register(async (scope) => {
+    requireApiKey(scope, authenticate);
+    serveMetrics(scope, options.registry);
+  });
+
   void app.register(
     async (api) => {
-      requireApiKey(api, createClientIdentifier([{ name: 'worker', key: options.apiToken }]));
+      requireApiKey(api, authenticate);
 
       const notFound = (reply: Parameters<typeof sendProblem>[0], instance: string, what: string) =>
         sendProblem(reply, {
