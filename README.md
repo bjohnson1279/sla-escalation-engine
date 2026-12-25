@@ -290,4 +290,6 @@ docker compose --profile mcp run --rm -i mcp
 docker compose --profile worker up --build worker
 ```
 
+`npm run test:docker` builds the image and checks the API, the worker and the MCP server in it, in containers of its own. CI runs it on every pull request.
+
 See [SLA_POLICY_NOTES.md](./SLA_POLICY_NOTES.md) regarding built-in illustrative calendars and escalation policies.
