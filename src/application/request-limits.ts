@@ -14,7 +14,7 @@ export interface RequestLimits {
   maxTicketSpanDays: number;
   /** Sum of those days over all tickets in one request. */
   maxTotalTicketDays: number;
-  /** Milestones in one inline policy. */
+  /** Milestones in one inline policy, over all priorities. */
   maxMilestones: number;
   /** Recurring holiday rules in an inline policy's calendar. */
   maxHolidayRules: number;
@@ -84,7 +84,10 @@ export function assertPolicySize(policy: SlaPolicyConfig, limits: RequestLimits)
   assertAtMost(
     'maxMilestones',
     limits.maxMilestones,
-    policy.milestones.length,
+    Object.values(policy.priorityMilestones ?? {}).reduce(
+      (sum, milestones) => sum + milestones.length,
+      policy.milestones.length,
+    ),
     `Number of milestones in policy "${policy.id}"`,
   );
   assertAtMost(

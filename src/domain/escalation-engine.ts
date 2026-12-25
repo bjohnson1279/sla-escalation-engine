@@ -3,7 +3,7 @@ import { DateTime } from 'luxon';
 import { BusinessClock } from './business-clock.js';
 import type { CompiledCalendar } from './compiled-calendar.js';
 import { DomainError, InvalidPolicyError } from './errors.js';
-import { SlaStateMachine } from './sla-state-machine.js';
+import { SlaStateMachine, type PriorityPeriod } from './sla-state-machine.js';
 import { formatUtcIso, parseUtcIsoTimestamp } from './timestamps.js';
 import type {
   ActiveInterval,
@@ -12,9 +12,11 @@ import type {
   MilestoneProjection,
   PauseBehavior,
   PauseInterval,
+  ReopenBehavior,
   SlaEvaluation,
   SlaEvaluationInput,
   SlaMetric,
+  SlaMilestone,
   SlaPolicyConfig,
   SlaPolicyDiffSummary,
   SlaStatus,
@@ -102,6 +104,52 @@ function mergeIntervals(intervals: ActiveInterval[]): ActiveInterval[] {
 const PROJECTION_HORIZON_DAYS = 400;
 
 const PAUSE_BEHAVIORS: readonly PauseBehavior[] = ['PAUSE', 'CONTINUE'];
+const REOPEN_BEHAVIORS: readonly ReopenBehavior[] = ['CONTINUE', 'RESET'];
+
+function milestonesForPriority(
+  policy: SlaPolicyConfig,
+  priority: string | null,
+): readonly SlaMilestone[] {
+  return (priority !== null && policy.priorityMilestones?.[priority]) || policy.milestones;
+}
+
+/** Milestones with equal keys are the same target, even when defined under different priorities. */
+function targetKey(m: SlaMilestone): string {
+  return JSON.stringify([m.id, m.metric, m.severity, m.thresholdBusinessMinutes]);
+}
+
+/**
+ * When a milestone actually triggered, given when its threshold was crossed. A target brought in
+ * by a later priority change cannot trigger before that change; one that was already in force can.
+ */
+function createTriggerTimeResolver(
+  policy: SlaPolicyConfig,
+  periods: readonly PriorityPeriod[],
+): (milestone: SlaMilestone, crossedAtUtc: string) => string {
+  if (periods.length === 1) {
+    return (_milestone, crossedAtUtc) => crossedAtUtc;
+  }
+  const keysByPriority = new Map<string | null, Set<string>>();
+  for (const { priority } of periods) {
+    if (!keysByPriority.has(priority)) {
+      keysByPriority.set(
+        priority,
+        new Set(milestonesForPriority(policy, priority).map(targetKey)),
+      );
+    }
+  }
+  const starts = periods.map((p) => parseUtcIsoTimestamp(p.startUtc).toMillis());
+
+  return (milestone, crossedAtUtc) => {
+    const crossedMs = parseUtcIsoTimestamp(crossedAtUtc).toMillis();
+    const key = targetKey(milestone);
+    const index = periods.findIndex(
+      (p, i) =>
+        (starts[i + 1] ?? Infinity) > crossedMs && keysByPriority.get(p.priority)!.has(key),
+    );
+    return index >= 0 && starts[index]! > crossedMs ? periods[index]!.startUtc : crossedAtUtc;
+  };
+}
 
 /** A validated policy with its digest and calendar lookups, reused across the tickets of one call. */
 export interface PreparedPolicy {
@@ -141,13 +189,51 @@ export class EscalationEngine {
       throw new InvalidPolicyError('SlaPolicyConfig must define at least one milestone.');
     }
 
+    if (
+      policy.reopenBehavior !== undefined &&
+      !REOPEN_BEHAVIORS.includes(policy.reopenBehavior)
+    ) {
+      throw new InvalidPolicyError(
+        `reopenBehavior must be one of ${REOPEN_BEHAVIORS.join(', ')}.`,
+        { reopenBehavior: policy.reopenBehavior },
+      );
+    }
+
+    EscalationEngine.validateMilestones(policy.milestones, policy.id);
+    const metricById = new Map(policy.milestones.map((m) => [m.id, m.metric]));
+
+    for (const [priority, milestones] of Object.entries(policy.priorityMilestones ?? {})) {
+      if (priority.trim().length === 0) {
+        throw new InvalidPolicyError('priorityMilestones has an empty priority name.');
+      }
+      if (!Array.isArray(milestones) || milestones.length === 0) {
+        throw new InvalidPolicyError(
+          `Priority "${priority}" in policy "${policy.id}" must define at least one milestone.`,
+          { priority },
+        );
+      }
+      EscalationEngine.validateMilestones(milestones, policy.id);
+      for (const { id, metric } of milestones) {
+        const knownMetric = metricById.get(id) ?? metric;
+        if (knownMetric !== metric) {
+          throw new InvalidPolicyError(
+            `Milestone id "${id}" is used for both ${knownMetric} and ${metric} in policy "${policy.id}".`,
+            { milestoneId: id, priority },
+          );
+        }
+        metricById.set(id, metric);
+      }
+    }
+  }
+
+  private static validateMilestones(milestones: readonly SlaMilestone[], policyId: string): void {
     const seenIds = new Set<string>();
-    for (const milestone of policy.milestones) {
+    for (const milestone of milestones) {
       if (!milestone.id || milestone.id.trim().length === 0) {
         throw new InvalidPolicyError('Every SlaMilestone requires a non-empty id.');
       }
       if (seenIds.has(milestone.id)) {
-        throw new InvalidPolicyError(`Duplicate milestone id "${milestone.id}" in policy "${policy.id}".`, {
+        throw new InvalidPolicyError(`Duplicate milestone id "${milestone.id}" in policy "${policyId}".`, {
           milestoneId: milestone.id,
         });
       }
@@ -218,16 +304,22 @@ export class EscalationEngine {
     // Per-metric pause behavior: CONTINUE metrics treat paused time as active time.
     const firstResponseBehavior: PauseBehavior = policy.pauseBehavior?.FIRST_RESPONSE ?? 'PAUSE';
     const resolutionBehavior: PauseBehavior = policy.pauseBehavior?.RESOLUTION ?? 'PAUSE';
-    const pausedAsActive: ActiveInterval[] = replay.pauseIntervals.map((p) => ({
-      startUtc: p.startUtc,
-      endUtc: p.endUtc,
-    }));
-    const intervalsFor = (behavior: PauseBehavior): ActiveInterval[] =>
-      behavior === 'CONTINUE'
-        ? mergeIntervals([...replay.activeIntervals, ...pausedAsActive])
-        : replay.activeIntervals;
-    const resolutionIntervals = intervalsFor(resolutionBehavior);
-    const firstResponseBaseIntervals = intervalsFor(firstResponseBehavior);
+    const startsAtOrAfter = (clockStartUtc: string) => {
+      const clockStartMs = parseUtcIsoTimestamp(clockStartUtc).toMillis();
+      return (i: { startUtc: string }): boolean =>
+        parseUtcIsoTimestamp(i.startUtc).toMillis() >= clockStartMs;
+    };
+    const intervalsFor = (behavior: PauseBehavior, clockStartUtc: string): ActiveInterval[] => {
+      const counts = startsAtOrAfter(clockStartUtc);
+      const active = replay.activeIntervals.filter(counts);
+      const paused = replay.pauseIntervals
+        .filter(counts)
+        .map(({ startUtc, endUtc }) => ({ startUtc, endUtc }));
+      return behavior === 'CONTINUE' ? mergeIntervals([...active, ...paused]) : active;
+    };
+    const resolutionIntervals = intervalsFor(resolutionBehavior, replay.resolutionClockStartUtc);
+    const firstResponseBaseIntervals = intervalsFor(firstResponseBehavior, replay.openedAtUtc);
+    const wasReset = replay.resolutionClockStartUtc !== replay.openedAtUtc;
     const skippedHolidays = new Set<string>();
 
     // Calculate resolution elapsed business minutes across all active intervals
@@ -248,9 +340,10 @@ export class EscalationEngine {
           rawAudit.push({
             type: 'BUSINESS_WINDOW_ROLLOVER',
             timestampUtc: effectiveStartUtc,
-            message: `Ticket opened outside business hours (${replay.openedAtUtc}); SLA clock rolled over to ${effectiveStartUtc}.`,
+            message: `Ticket ${wasReset ? 'reopened' : 'opened'} outside business hours (${replay.resolutionClockStartUtc}); SLA clock rolled over to ${effectiveStartUtc}.`,
             details: {
               openedAtUtc: replay.openedAtUtc,
+              ...(wasReset ? { reopenedAtUtc: replay.resolutionClockStartUtc } : {}),
               effectiveStartUtc,
               timezone: policy.calendar.timezone,
             },
@@ -268,6 +361,8 @@ export class EscalationEngine {
     // Calculate pause intervals excluded business minutes
     const pauseIntervals: PauseInterval[] = [];
     let totalPausedBusinessMinutes = 0;
+    let resolutionPausedBusinessMinutes = 0;
+    const countsForResolution = startsAtOrAfter(replay.resolutionClockStartUtc);
 
     for (const pause of replay.pauseIntervals) {
       const startDt = parseUtcIsoTimestamp(pause.startUtc);
@@ -279,6 +374,11 @@ export class EscalationEngine {
       }
 
       totalPausedBusinessMinutes = roundMinutes(totalPausedBusinessMinutes + calc.businessMinutes);
+      if (resolutionBehavior === 'PAUSE' && countsForResolution(pause)) {
+        resolutionPausedBusinessMinutes = roundMinutes(
+          resolutionPausedBusinessMinutes + calc.businessMinutes,
+        );
+      }
       pauseIntervals.push({
         ...pause,
         excludedBusinessMinutes: calc.businessMinutes,
@@ -346,7 +446,7 @@ export class EscalationEngine {
       type: 'ELAPSED_BUSINESS_MINUTES',
       timestampUtc: replay.resolvedAtUtc ?? replay.evaluatedAtUtc,
       businessMinutes: resolutionElapsed,
-      message: `Computed RESOLUTION elapsed business time: ${resolutionElapsed} minutes (excluded ${resolutionBehavior === 'PAUSE' ? totalPausedBusinessMinutes : 0} paused business minutes).`,
+      message: `Computed RESOLUTION elapsed business time: ${resolutionElapsed} minutes (excluded ${resolutionPausedBusinessMinutes} paused business minutes).`,
       details: {
         metric: 'RESOLUTION',
         cutoffUtc: replay.resolvedAtUtc ?? replay.evaluatedAtUtc,
@@ -354,8 +454,13 @@ export class EscalationEngine {
       },
     });
 
-    // Data-driven milestone evaluation (zero hardcoded priority/tier branches)
-    const sortedMilestones = [...policy.milestones].sort((a, b) => {
+    // Data-driven milestone evaluation (zero hardcoded priority/tier branches). A priority's
+    // milestones are measured from the start of the clock, not from the priority change.
+    const { targetPriority } = replay;
+    const applicableMilestones = (['FIRST_RESPONSE', 'RESOLUTION'] as const).flatMap((metric) =>
+      milestonesForPriority(policy, targetPriority[metric]).filter((m) => m.metric === metric),
+    );
+    const sortedMilestones = applicableMilestones.sort((a, b) => {
       if (a.thresholdBusinessMinutes !== b.thresholdBusinessMinutes) {
         return a.thresholdBusinessMinutes - b.thresholdBusinessMinutes;
       }
@@ -366,6 +471,7 @@ export class EscalationEngine {
     });
 
     // sortedMilestones is ordered by threshold, so each metric's thresholds are ascending.
+    const resolveTriggerTime = createTriggerTimeResolver(policy, replay.priorityPeriods);
     const findTriggers = (metric: SlaMetric, intervals: ActiveInterval[], elapsed: number) => {
       const reached = sortedMilestones.filter(
         (m) => m.metric === metric && elapsed >= m.thresholdBusinessMinutes,
@@ -375,7 +481,9 @@ export class EscalationEngine {
         reached.map((m) => m.thresholdBusinessMinutes),
         calendar,
       );
-      return reached.map((m, i) => [m.id, triggers[i] ?? replay.evaluatedAtUtc] as const);
+      return reached.map(
+        (m, i) => [m.id, resolveTriggerTime(m, triggers[i] ?? replay.evaluatedAtUtc)] as const,
+      );
     };
     const triggeredAtById = new Map([
       ...findTriggers('FIRST_RESPONSE', firstResponseActiveIntervals, firstResponseElapsed),
@@ -444,6 +552,7 @@ export class EscalationEngine {
         running: !firstResponseStopped && (!isPaused || firstResponseBehavior === 'CONTINUE'),
         stopped: firstResponseStopped,
         pauseBehavior: firstResponseBehavior,
+        targetPriority: targetPriority.FIRST_RESPONSE,
         elapsedBusinessMinutes: firstResponseElapsed,
       },
       {
@@ -451,6 +560,7 @@ export class EscalationEngine {
         running: !resolutionStopped && (!isPaused || resolutionBehavior === 'CONTINUE'),
         stopped: resolutionStopped,
         pauseBehavior: resolutionBehavior,
+        targetPriority: targetPriority.RESOLUTION,
         elapsedBusinessMinutes: resolutionElapsed,
       },
     ];
@@ -547,6 +657,7 @@ export class EscalationEngine {
       ticketId: input.ticketId,
       evaluatedAtUtc: replay.evaluatedAtUtc,
       currentState: replay.currentState,
+      currentPriority: replay.priorityPeriods.at(-1)!.priority,
       openedAtUtc: replay.openedAtUtc,
       firstResponseAtUtc: replay.firstResponseAtUtc,
       resolvedAtUtc: replay.resolvedAtUtc,

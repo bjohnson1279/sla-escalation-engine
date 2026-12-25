@@ -81,6 +81,14 @@ export type MilestoneSeverity = 'WARNING' | 'BREACH';
  */
 export type PauseBehavior = 'PAUSE' | 'CONTINUE';
 
+/**
+ * What REOPENED does to the resolution clock.
+ * - CONTINUE: it picks up where it stopped when the ticket was resolved (default).
+ * - RESET: it restarts from zero, as if the ticket were opened at that moment.
+ * The first-response clock is not affected.
+ */
+export type ReopenBehavior = 'CONTINUE' | 'RESET';
+
 export interface SlaMilestone {
   id: string;
   name: string;
@@ -110,7 +118,15 @@ export interface SlaPolicyConfig {
    * so omitting this field keeps the original behavior (and policy digest).
    */
   pauseBehavior?: Partial<Record<SlaMetric, PauseBehavior>>;
+  /** Optional; omitting it means CONTINUE and keeps the original policy digest. */
+  reopenBehavior?: ReopenBehavior;
+  /** Milestones for tickets without a priority, or when priorityMilestones is omitted. */
   milestones: SlaMilestone[];
+  /**
+   * Optional milestones per ticket priority (e.g. "P1"), replacing `milestones` for tickets with
+   * that priority. A milestone id may repeat across priorities but must keep the same metric.
+   */
+  priorityMilestones?: Record<string, SlaMilestone[]>;
 }
 
 export type TicketEventType =
@@ -120,7 +136,8 @@ export type TicketEventType =
   | 'RESUMED'
   | 'FIRST_RESPONSE'
   | 'RESOLVED'
-  | 'REOPENED';
+  | 'REOPENED'
+  | 'PRIORITY_CHANGED';
 
 export interface TicketEvent {
   /** Idempotent event key used to deduplicate replayed or duplicate deliveries. */
@@ -131,6 +148,8 @@ export interface TicketEvent {
   actor?: string;
   /** Required for PAUSED events (e.g. "WAITING_ON_CUSTOMER", "PENDING_VENDOR"). */
   reason?: string;
+  /** Required for PRIORITY_CHANGED, optional on OPENED, not used on other events. */
+  priority?: string;
   metadata?: Record<string, string | number | boolean>;
 }
 
@@ -156,6 +175,7 @@ export type AuditEntryType =
   | 'EVENT_DEDUPLICATED'
   | 'EVENT_REORDERED'
   | 'EVENT_IGNORED'
+  | 'RESOLUTION_CLOCK_RESET'
   | 'BUSINESS_WINDOW_ROLLOVER'
   | 'ELAPSED_BUSINESS_MINUTES'
   | 'PAUSE_EXCLUSION'
@@ -190,6 +210,8 @@ export interface MetricClockState {
   /** True once the metric has been satisfied or stopped (first response given, or ticket resolved). */
   stopped: boolean;
   pauseBehavior: PauseBehavior;
+  /** Priority whose milestones apply: the current one, or the one in force when the metric stopped. */
+  targetPriority: string | null;
   elapsedBusinessMinutes: number;
 }
 
@@ -227,6 +249,8 @@ export interface SlaEvaluation {
   ticketId: string;
   evaluatedAtUtc: string;
   currentState: TicketLifecycleState;
+  /** Latest priority from the event stream, or null if it never carried one. */
+  currentPriority: string | null;
   openedAtUtc: string;
   firstResponseAtUtc: string | null;
   resolvedAtUtc: string | null;

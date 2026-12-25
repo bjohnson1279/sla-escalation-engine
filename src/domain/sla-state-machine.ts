@@ -5,9 +5,17 @@ import type {
   AuditEntry,
   PauseInterval,
   SlaEvaluationInput,
+  SlaMetric,
   SlaPolicyConfig,
+  TicketEvent,
   TicketLifecycleState,
 } from './types.js';
+
+export interface PriorityPeriod {
+  priority: string | null;
+  /** In force from here until the next period starts. */
+  startUtc: string;
+}
 
 export interface ReplayResult {
   evaluatedAtUtc: string;
@@ -15,6 +23,12 @@ export interface ReplayResult {
   firstResponseAtUtc: string | null;
   resolvedAtUtc: string | null;
   currentState: TicketLifecycleState;
+  /** Priority history in time order. Never empty: the first period starts at OPENED. */
+  priorityPeriods: PriorityPeriod[];
+  /** Priority each metric is measured against: the one in force when it stopped, else the current one. */
+  targetPriority: Record<SlaMetric, string | null>;
+  /** When the resolution clock started: OPENED, or the last REOPENED that reset it. */
+  resolutionClockStartUtc: string;
   deduplicatedEventKeys: string[];
   pauseIntervals: Omit<PauseInterval, 'excludedBusinessMinutes'>[];
   activeIntervals: ActiveInterval[];
@@ -54,6 +68,25 @@ export class SlaStateMachine {
     let activeStartUtc: string | null = null;
     let pauseStartUtc: string | null = null;
     let pauseReason: string | null = null;
+
+    const priorityPeriods: PriorityPeriod[] = [];
+    let firstResponsePriority: string | null = null;
+    let resolvedPriority: string | null = null;
+    let resolutionClockStartUtc: string | null = null;
+
+    const currentPriority = (): string | null => priorityPeriods.at(-1)?.priority ?? null;
+    const setPriority = (priority: string | null, event: TicketEvent, utc: string): void => {
+      const known = policy.priorityMilestones;
+      if (priority !== null && known && !Object.hasOwn(known, priority)) {
+        throw new EvaluationInvariantError(
+          `Priority "${priority}" is not defined by policy "${policy.id}". Defined priorities: ${Object.keys(known).join(', ')}.`,
+          { eventKey: event.eventKey, priority, definedPriorities: Object.keys(known) },
+        );
+      }
+      if (priorityPeriods.length === 0 || priority !== currentPriority()) {
+        priorityPeriods.push({ priority, startUtc: utc });
+      }
+    };
 
     // Mark duplicates and late deliveries in delivery order: the first delivery of an eventKey wins.
     let latestDeliveredMs = -Infinity;
@@ -107,6 +140,8 @@ export class SlaStateMachine {
           }
           state = 'OPEN';
           openedAtUtc = utc;
+          resolutionClockStartUtc = utc;
+          setPriority(event.priority ?? null, event, utc);
           activeStartUtc = utc;
           break;
         }
@@ -143,6 +178,7 @@ export class SlaStateMachine {
             );
           }
           firstResponseAtUtc = utc;
+          firstResponsePriority = currentPriority();
           break;
         }
 
@@ -217,6 +253,7 @@ export class SlaStateMachine {
             pauseReason = null;
           }
           resolvedAtUtc = utc;
+          resolvedPriority = currentPriority();
           state = 'RESOLVED';
           break;
         }
@@ -231,6 +268,32 @@ export class SlaStateMachine {
           resolvedAtUtc = null;
           activeStartUtc = utc;
           state = 'OPEN';
+          if (policy.reopenBehavior === 'RESET') {
+            resolutionClockStartUtc = utc;
+            auditEntries.push({
+              type: 'RESOLUTION_CLOCK_RESET',
+              timestampUtc: utc,
+              message: `RESOLUTION clock restarted from zero because the ticket was reopened at ${utc}.`,
+              details: { eventKey: event.eventKey, metric: 'RESOLUTION' },
+            });
+          }
+          break;
+        }
+
+        case 'PRIORITY_CHANGED': {
+          if (state === 'NEW') {
+            throw new InvalidStateTransitionError(
+              `Cannot apply PRIORITY_CHANGED when ticket is in state "${state}".`,
+              { currentState: state, eventKey: event.eventKey },
+            );
+          }
+          if (!event.priority || event.priority.trim().length === 0) {
+            throw new InvalidStateTransitionError(
+              'PRIORITY_CHANGED event requires a non-empty priority.',
+              { eventKey: event.eventKey },
+            );
+          }
+          setPriority(event.priority, event, utc);
           break;
         }
       }
@@ -244,12 +307,15 @@ export class SlaStateMachine {
           type: event.type,
           state,
           ...(event.reason ? { reason: event.reason } : {}),
+          ...(event.priority && (event.type === 'OPENED' || event.type === 'PRIORITY_CHANGED')
+            ? { priority: event.priority }
+            : {}),
           ...(event.actor ? { actor: event.actor } : {}),
         },
       });
     }
 
-    if (openedAtUtc === null) {
+    if (openedAtUtc === null || resolutionClockStartUtc === null) {
       throw new EvaluationInvariantError(
         `Ticket "${input.ticketId}" has no OPENED event at or before asOfUtc (${evaluatedAtUtc}).`,
         { ticketId: input.ticketId, asOfUtc: evaluatedAtUtc },
@@ -273,6 +339,17 @@ export class SlaStateMachine {
       firstResponseAtUtc,
       resolvedAtUtc,
       currentState: state,
+      priorityPeriods,
+      targetPriority: {
+        FIRST_RESPONSE:
+          firstResponseAtUtc !== null
+            ? firstResponsePriority
+            : resolvedAtUtc !== null
+              ? resolvedPriority
+              : currentPriority(),
+        RESOLUTION: resolvedAtUtc !== null ? resolvedPriority : currentPriority(),
+      },
+      resolutionClockStartUtc,
       deduplicatedEventKeys,
       pauseIntervals,
       activeIntervals,

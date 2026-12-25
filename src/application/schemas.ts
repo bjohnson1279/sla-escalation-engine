@@ -100,7 +100,9 @@ export const SlaPolicyConfigSchema = z.object({
     })
     .strict()
     .optional(),
+  reopenBehavior: z.enum(['CONTINUE', 'RESET']).optional(),
   milestones: z.array(SlaMilestoneSchema).min(1),
+  priorityMilestones: z.record(z.string().min(1), z.array(SlaMilestoneSchema).min(1)).optional(),
 });
 
 export const TicketEventSchema = z.object({
@@ -113,10 +115,12 @@ export const TicketEventSchema = z.object({
     'FIRST_RESPONSE',
     'RESOLVED',
     'REOPENED',
+    'PRIORITY_CHANGED',
   ]),
   timestamp: ExplicitUtcIsoTimestampSchema,
   actor: z.string().min(1).optional(),
   reason: z.string().min(1).optional(),
+  priority: z.string().min(1).optional(),
   metadata: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional(),
 });
 
