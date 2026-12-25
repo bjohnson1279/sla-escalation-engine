@@ -3,10 +3,18 @@ import Fastify from 'fastify';
 import { EvaluateSlaUseCase } from '../../application/evaluate-sla.use-case.js';
 import { createMetricsRegistry } from '../http/metrics.js';
 import { registerWorkerApi } from './api.js';
-import { findUnusedTargets, loadConfig, loadPolicies, loadTargets, type WebhookTarget } from './config.js';
+import {
+  defaultTarget,
+  findUnusedTargets,
+  loadConfig,
+  loadPolicies,
+  loadTargets,
+  type WebhookTarget,
+} from './config.js';
 import { EscalationWorker } from './escalation-worker.js';
 import { startLoop } from './loop.js';
 import { registerWorkerMetrics } from './metrics.js';
+import { createSlackSender, SLACK_GAP_MS } from './slack.js';
 import { WorkerStore } from './store.js';
 import { createWebhookSender } from './webhook.js';
 
@@ -17,6 +25,7 @@ async function main(): Promise<void> {
   const config = loadConfig(process.env);
   const policies = loadPolicies(config.WORKER_POLICIES_FILE);
   const targets = loadTargets(config.WORKER_TARGETS_FILE);
+  const fallback = defaultTarget(config);
   const engine = new EvaluateSlaUseCase(policies);
   const store = new WorkerStore(config.WORKER_DB_PATH);
   const app = Fastify({ logger: true });
@@ -25,8 +34,10 @@ async function main(): Promise<void> {
   if (unused.length > 0) {
     app.log.warn({ targets: unused }, 'No policy notifies these webhook targets');
   }
-  const sender = ({ url, secret }: WebhookTarget) =>
-    createWebhookSender({ url, secret, timeoutMs: WEBHOOK_TIMEOUT_MS });
+  const sender = (target: WebhookTarget) =>
+    target.type === 'slack'
+      ? createSlackSender({ url: target.url, timeoutMs: WEBHOOK_TIMEOUT_MS })
+      : createWebhookSender({ url: target.url, secret: target.secret, timeoutMs: WEBHOOK_TIMEOUT_MS });
   const worker = new EscalationWorker({
     store,
     engine,
@@ -42,7 +53,7 @@ async function main(): Promise<void> {
     ...(config.WORKER_RETENTION_DAYS > 0 && {
       retentionMs: config.WORKER_RETENTION_DAYS * 86_400_000,
     }),
-    send: sender({ url: config.WEBHOOK_URL, secret: config.WEBHOOK_SECRET }),
+    send: sender(fallback),
     targets: new Map([...targets].map(([name, target]) => [name, sender(target)])),
   });
   registerWorkerApi(app, { worker, store, apiToken: config.WORKER_API_TOKEN, registry });
@@ -57,13 +68,15 @@ async function main(): Promise<void> {
     config.WORKER_POLL_MS,
     (err) => app.log.error({ err }, 'Checking tickets failed'),
   );
-  const stopDeliveries = worker.destinations().map((target) =>
-    startLoop(
-      () => worker.deliverDue(target),
-      config.WORKER_POLL_MS,
-      (err) => app.log.error({ err, target }, 'Delivering webhooks failed'),
-    ),
-  );
+  const stopDeliveries = worker.destinations().map((name) => {
+    const slack = (name === null ? fallback : targets.get(name))?.type === 'slack';
+    return startLoop(
+      () => worker.deliverDue(name, slack ? 1 : undefined),
+      slack ? Math.max(config.WORKER_POLL_MS, SLACK_GAP_MS) : config.WORKER_POLL_MS,
+      (err) => app.log.error({ err, target: name }, 'Delivering webhooks failed'),
+      slack ? SLACK_GAP_MS : 0,
+    );
+  });
 
   const stopCleanup = startLoop(
     () => worker.deleteOldTickets(),

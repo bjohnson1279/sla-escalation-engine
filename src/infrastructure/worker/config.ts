@@ -19,14 +19,26 @@ const WebhookSecretSchema = z.string().superRefine((value, ctx) => {
   }
 });
 
-const TargetsSchema = z.record(
-  z.string().min(1),
-  z.strictObject({ url: WebhookUrlSchema, secret: WebhookSecretSchema }),
-);
+const SLACK_HOSTS = ['hooks.slack.com', 'hooks.slack-gov.com'];
+const SlackUrlSchema = z.string().refine((value) => {
+  const url = URL.canParse(value) ? new URL(value) : null;
+  return url !== null && url.protocol === 'https:' && SLACK_HOSTS.includes(url.host);
+}, 'must be a Slack incoming webhook URL (https://hooks.slack.com/services/...)');
+
+const TargetSchema = z.discriminatedUnion('type', [
+  z.strictObject({
+    type: z.literal('webhook').optional(),
+    url: WebhookUrlSchema,
+    secret: WebhookSecretSchema,
+  }),
+  z.strictObject({ type: z.literal('slack'), url: SlackUrlSchema }),
+]);
+const TargetsSchema = z.record(z.string().min(1), TargetSchema);
 
 const EnvSchema = z.object({
-  WEBHOOK_URL: WebhookUrlSchema,
-  WEBHOOK_SECRET: WebhookSecretSchema,
+  WEBHOOK_URL: WebhookUrlSchema.optional(),
+  WEBHOOK_SECRET: WebhookSecretSchema.optional(),
+  SLACK_WEBHOOK_URL: SlackUrlSchema.optional(),
   WORKER_TARGETS_FILE: z.string().min(1).optional(),
   WORKER_API_TOKEN: z.string().min(24, 'must be at least 24 characters'),
   WORKER_DB_PATH: z.string().min(1).default('./data/worker.db'),
@@ -57,7 +69,21 @@ function listProblems(error: z.ZodError): string {
   return error.issues.map((i) => `  ${i.path.join('.')}: ${i.message}`).join('\n');
 }
 
-export type WebhookTarget = z.infer<typeof TargetsSchema>[string];
+export type WebhookTarget = z.infer<typeof TargetSchema>;
+
+/** Where webhooks go when their notify target isn't in the targets file. */
+export function defaultTarget(config: WorkerConfig): WebhookTarget {
+  const { WEBHOOK_URL: url, WEBHOOK_SECRET: secret, SLACK_WEBHOOK_URL: slackUrl } = config;
+  if (slackUrl !== undefined && url === undefined) {
+    return { type: 'slack', url: slackUrl };
+  }
+  if (slackUrl === undefined && url !== undefined && secret !== undefined) {
+    return { url, secret };
+  }
+  throw new Error(
+    'Invalid worker configuration:\n  Set either WEBHOOK_URL and WEBHOOK_SECRET, or SLACK_WEBHOOK_URL.',
+  );
+}
 
 /** Load the notify targets that have their own webhook from a JSON object, keyed by name. */
 export function loadTargets(path: string | undefined): ReadonlyMap<string, WebhookTarget> {

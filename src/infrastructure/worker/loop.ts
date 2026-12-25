@@ -1,11 +1,12 @@
 /**
- * Run a task repeatedly, one at a time. It runs again at once while it reports more work,
- * and otherwise after the interval. The returned function stops it and waits for the current run.
+ * Run a task repeatedly, one at a time. It runs again after `gapMs` while it reports more
+ * work, and otherwise after the interval. The returned function stops it and waits for the current run.
  */
 export function startLoop(
   task: () => boolean | Promise<boolean>,
   intervalMs: number,
   onError: (err: unknown) => void,
+  gapMs = 0,
 ): () => Promise<void> {
   let stopped = false;
   let wake: (() => void) | undefined;
@@ -28,7 +29,7 @@ export function startLoop(
         onError(err);
       }
       if (!stopped) {
-        await pause(more ? 0 : intervalMs);
+        await pause(more ? gapMs : intervalMs);
       }
     }
   })();

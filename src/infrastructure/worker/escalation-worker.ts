@@ -25,6 +25,9 @@ export const RETRY_DELAYS_MS: readonly number[] = [
   8 * HOUR_MS,
 ];
 
+/** The longest a receiver can ask to be left alone. */
+const MAX_RETRY_AFTER_MS = HOUR_MS;
+
 /** Must be longer than the webhook timeout, or a slow delivery would be sent twice. */
 export const DELIVERY_LEASE_MS = MINUTE_MS;
 const DELIVERY_BATCH = 10;
@@ -175,13 +178,13 @@ export class EscalationWorker {
    * Send the due webhooks of one destination. Returns true when more may be waiting. Run each
    * destination separately, so that a slow receiver only delays its own webhooks.
    */
-  public async deliverDue(target: string | null = null): Promise<boolean> {
+  public async deliverDue(target: string | null = null, limit = DELIVERY_BATCH): Promise<boolean> {
     const { store, logger, onAttempt, reminders } = this.options;
     const send = target === null ? this.options.send : this.targets.get(target);
     if (!send) {
       throw new Error(`Notify target "${target}" has no webhook of its own.`);
     }
-    const claimed = store.claimDeliveries(this.now(), DELIVERY_LEASE_MS, DELIVERY_BATCH, target, [
+    const claimed = store.claimDeliveries(this.now(), DELIVERY_LEASE_MS, limit, target, [
       ...this.targets.keys(),
     ]);
 
@@ -202,7 +205,10 @@ export class EscalationWorker {
           return;
         }
         const delay = RETRY_DELAYS_MS[attempts - 1];
-        const retryAt = delay === undefined ? null : this.now() + delay;
+        const retryAt = 
+          delay === undefined
+            ? null
+            : this.now() + Math.max(delay, Math.min(result.retryAfterMs ?? 0, MAX_RETRY_AFTER_MS));
         store.markAttemptFailed(id, result.error, retryAt);
         onAttempt?.(retryAt === null ? 'failed' : 'retry', target);
         if (retryAt === null) {
@@ -212,7 +218,7 @@ export class EscalationWorker {
         }
       }),
     );
-    return claimed.length === DELIVERY_BATCH;
+    return claimed.length === limit;
   }
 
   /** Runs inside a transaction, so the schedule and the deliveries always change together. */
