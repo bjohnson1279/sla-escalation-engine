@@ -1,5 +1,6 @@
 import type { EvaluateSlaUseCase } from '../../application/evaluate-sla.use-case.js';
 import { DEFAULT_REQUEST_LIMITS, assertTicketSpan } from '../../application/request-limits.js';
+import { BusinessClock } from '../../domain/business-clock.js';
 import { EvaluationInvariantError } from '../../domain/errors.js';
 import type { SlaEvaluation, TicketEvent, TriggeredMilestone } from '../../domain/types.js';
 import type { AttemptOutcome } from './metrics.js';
@@ -40,6 +41,13 @@ export interface WorkerLogger {
   error(details: object, message: string): void;
 }
 
+export interface ReminderOptions {
+  /** Business minutes, on the policy's calendar, between one webhook and the next. */
+  everyMinutes: number;
+  /** Reminders sent for one escalation before giving up. */
+  limit: number;
+}
+
 export interface EscalationWorkerOptions {
   store: WorkerStore;
   engine: EvaluateSlaUseCase;
@@ -47,6 +55,8 @@ export interface EscalationWorkerOptions {
   logger: WorkerLogger;
   /** Milestones that triggered longer ago than this when first noticed are not sent. */
   maxLateMs: number;
+  /** Without it, no reminders are sent. */
+  reminders?: ReminderOptions;
   now?: () => number;
   /** Called after each delivery attempt, for metrics. */
   onAttempt?: (outcome: AttemptOutcome) => void;
@@ -99,6 +109,15 @@ export class EscalationWorker {
     });
   }
 
+  /** Stop reminders for every escalation of a ticket so far. Later ones start their own. */
+  public acknowledge(ticketId: string, by: string | null): number {
+    const { store } = this.options;
+    return store.transaction(() => {
+      store.cancelReminders(ticketId, null);
+      return store.acknowledge(ticketId, by, this.now());
+    });
+  }
+
   /** Evaluate a stored ticket as of now without changing anything. */
   public evaluate(ticketId: string, policyId: string): SlaEvaluation {
     const events = this.options.store.listEvents(ticketId);
@@ -108,7 +127,7 @@ export class EscalationWorker {
     });
   }
 
-  /** Evaluate tickets whose next milestone is due. Returns true when more may be waiting. */
+  /** Evaluate tickets with a milestone or reminder due. Returns true when more may be waiting. */
   public checkDueTickets(): boolean {
     const { store, logger } = this.options;
     const due = store.ticketsDue(this.now(), TICKET_BATCH);
@@ -129,7 +148,7 @@ export class EscalationWorker {
 
   /** Send due webhooks. Returns true when more may be waiting. */
   public async deliverDue(): Promise<boolean> {
-    const { store, send, logger, onAttempt } = this.options;
+    const { store, send, logger, onAttempt, reminders } = this.options;
     const claimed = store.claimDeliveries(this.now(), DELIVERY_LEASE_MS, DELIVERY_BATCH);
 
     await Promise.all(
@@ -137,7 +156,13 @@ export class EscalationWorker {
         const result = await send(id, payload);
         const details = { deliveryId: id, ticketId, milestoneId, attempts };
         if (result.ok) {
-          store.markDelivered(id, this.now());
+          store.transaction(() => {
+            store.markDelivered(id, this.now());
+            if (reminders) {
+              // The time until the next reminder starts now.
+              store.checkTicketSoon(ticketId, this.now());
+            }
+          });
           onAttempt?.('delivered');
           logger.info(details, 'Webhook delivered');
           return;
@@ -172,7 +197,7 @@ export class EscalationWorker {
     // The last reopen that reset the resolution clock, if any: its milestones can trigger again.
     const lastReset = evaluation.auditTrace.filter((a) => a.type === 'RESOLUTION_CLOCK_RESET').at(-1);
     const resolutionCycle = (lastReset?.details?.eventKey as string | undefined) ?? '';
-    const currentKeys = new Set<string>();
+    const triggered: { milestone: TriggeredMilestone; dedupeKey: string }[] = [];
     for (const milestone of evaluation.triggeredMilestones) {
       const cycle = milestone.metric === 'RESOLUTION' ? resolutionCycle : '';
       const dedupeKey = JSON.stringify([
@@ -181,7 +206,7 @@ export class EscalationWorker {
         milestone.thresholdBusinessMinutes,
         cycle,
       ]);
-      currentKeys.add(dedupeKey);
+      triggered.push({ milestone, dedupeKey });
       store.recordDelivery(
         {
           ticketId,
@@ -195,14 +220,84 @@ export class EscalationWorker {
         now,
       );
     }
-    store.cancelObsolete(ticketId, resolutionCycle, currentKeys);
+    store.cancelObsolete(ticketId, resolutionCycle, new Set(triggered.map((t) => t.dedupeKey)));
+    const reminderDue = this.remind(evaluation, triggered, events, now);
     store.scheduleTicket(
       ticketId,
-      nextCheckAt(evaluation, events, now),
+      nextCheckAt(evaluation, events, reminderDue, now),
       evaluation.currentState === 'RESOLVED',
     );
     return evaluation;
   }
+
+  /**
+   * Queue a reminder if one is due. Only the most serious open escalation is repeated, so a
+   * breach takes over from its warning. Returns when the next reminder is due, if that is known.
+   */
+  private remind(
+    evaluation: SlaEvaluation,
+    triggered: readonly { milestone: TriggeredMilestone; dedupeKey: string }[],
+    events: readonly TicketEvent[],
+    now: number,
+  ): number | null {
+    const { store, engine, reminders } = this.options;
+    const { ticketId } = evaluation;
+    // Nobody needs chasing once the metric has stopped, or while it is paused.
+    const running = new Set(evaluation.metricClocks.filter((c) => c.running).map((c) => c.metric));
+    const open = triggered
+      .filter(({ milestone }) => running.has(milestone.metric))
+      .map((t) => ({ ...t, thread: store.escalationThread(ticketId, t.dedupeKey) }))
+      .filter(({ thread }) => thread[0]?.acknowledgedAt === null)
+      .sort((a, b) => compareUrgency(b.milestone, a.milestone))[0];
+    const escalation = open?.thread[0];
+    store.cancelReminders(ticketId, escalation?.id ?? null);
+
+    const sent = open ? open.thread.length - 1 : 0;
+    const lastDeliveredAt = open?.thread.at(-1)?.deliveredAt ?? null;
+    if (!reminders || !open || !escalation || lastDeliveredAt === null || sent >= reminders.limit) {
+      return null;
+    }
+
+    // Count again from a resume or reopen, so that it doesn't set off a reminder at once.
+    const from = events
+      .filter((e) => e.type === 'RESUMED' || e.type === 'REOPENED')
+      .map((e) => Date.parse(e.timestamp))
+      .filter((ms) => ms <= now)
+      .reduce((latest, ms) => Math.max(latest, ms), lastDeliveredAt);
+    const due = BusinessClock.addBusinessMinutes(
+      new Date(from).toISOString(),
+      reminders.everyMinutes,
+      engine.resolvePolicy(evaluation.policyId).calendar,
+    );
+    if (due === null || Date.parse(due) > now) {
+      return due === null ? null : Date.parse(due);
+    }
+
+    const number = sent + 1;
+    store.recordDelivery(
+      {
+        ticketId,
+        milestoneId: open.milestone.milestoneId,
+        metric: open.milestone.metric,
+        cycle: '',
+        dedupeKey: JSON.stringify([escalation.id, number]),
+        status: 'pending',
+        payload: buildPayload(evaluation, open.milestone, { escalationId: escalation.id, number }),
+        reminderOf: escalation.id,
+      },
+      now,
+    );
+    return null;
+  }
+}
+
+/** Positive when a is more urgent than b: breaches first, then higher tiers, then the latest. */
+function compareUrgency(a: TriggeredMilestone, b: TriggeredMilestone): number {
+  return (
+    Number(a.severity === 'BREACH') - Number(b.severity === 'BREACH') ||
+    a.escalationTier - b.escalationTier ||
+    Date.parse(a.triggeredAtUtc) - Date.parse(b.triggeredAtUtc)
+  );
 }
 
 /** Now, or the ticket's first event if that is slightly ahead: a ticket can't be evaluated before it. */
@@ -214,9 +309,13 @@ function evaluationTime(events: readonly TicketEvent[], now: number): string {
 function nextCheckAt(
   evaluation: SlaEvaluation,
   events: readonly TicketEvent[],
+  reminderDue: number | null,
   now: number,
 ): number | null {
   const candidates = events.map((e) => Date.parse(e.timestamp)).filter((ms) => ms > now);
+  if (reminderDue !== null) {
+    candidates.push(reminderDue);
+  }
   if (evaluation.nextMilestone?.dueAtUtc) {
     candidates.push(Date.parse(evaluation.nextMilestone.dueAtUtc));
   } else if (evaluation.pendingMilestones.some((m) => m.clockRunning)) {
@@ -225,10 +324,14 @@ function nextCheckAt(
   return candidates.length === 0 ? null : Math.max(now + 1, Math.min(...candidates));
 }
 
-function buildPayload(evaluation: SlaEvaluation, milestone: TriggeredMilestone): string {
+function buildPayload(
+  evaluation: SlaEvaluation,
+  milestone: TriggeredMilestone,
+  reminder?: { escalationId: string; number: number },
+): string {
   return JSON.stringify({
-    type: 'sla.milestone.triggered',
-    timestamp: milestone.triggeredAtUtc,
+    type: reminder ? 'sla.milestone.reminder' : 'sla.milestone.triggered',
+    timestamp: reminder ? evaluation.evaluatedAtUtc : milestone.triggeredAtUtc,
     data: {
       ticketId: evaluation.ticketId,
       policyId: evaluation.policyId,
@@ -240,6 +343,7 @@ function buildPayload(evaluation: SlaEvaluation, milestone: TriggeredMilestone):
       currentPriority: evaluation.currentPriority,
       slaStatus: evaluation.slaStatus,
       milestone,
+      ...(reminder && { reminder }),
     },
   });
 }

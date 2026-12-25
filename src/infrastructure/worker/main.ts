@@ -24,6 +24,12 @@ async function main(): Promise<void> {
     logger: app.log,
     onAttempt: registerWorkerMetrics(registry, store),
     maxLateMs: config.WORKER_MAX_LATE_HOURS * 3_600_000,
+    ...(config.WORKER_REMINDER_MINUTES > 0 && {
+      reminders: {
+        everyMinutes: config.WORKER_REMINDER_MINUTES,
+        limit: config.WORKER_REMINDER_LIMIT,
+      },
+    }),
     send: createWebhookSender({
       url: config.WEBHOOK_URL,
       secret: config.WEBHOOK_SECRET,

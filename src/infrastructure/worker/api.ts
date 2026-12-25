@@ -16,6 +16,10 @@ const IngestRequestSchema = z
   })
   .strict();
 
+const AcknowledgeRequestSchema = z
+  .object({ by: z.string().trim().min(1).max(200).optional() })
+  .strict();
+
 const DeliveryQuerySchema = z.object({
   status: z.enum(DELIVERY_STATUSES).optional(),
   ticketId: z.string().min(1).optional(),
@@ -43,6 +47,9 @@ function presentDelivery(delivery: Delivery) {
     lastError: delivery.lastError,
     createdAtUtc: toUtc(delivery.createdAt),
     deliveredAtUtc: toUtc(delivery.deliveredAt),
+    reminderOf: delivery.reminderOf,
+    acknowledgedAtUtc: toUtc(delivery.acknowledgedAt),
+    acknowledgedBy: delivery.acknowledgedBy,
     payload: JSON.parse(delivery.payload) as unknown,
   };
 }
@@ -107,6 +114,18 @@ export function registerWorkerApi(app: FastifyInstance, options: WorkerApiOption
           deliveries: store.listDeliveries({ ticketId, limit: 500 }).map(presentDelivery),
         };
       });
+
+      api.post<{ Params: { ticketId: string } }>(
+        '/tickets/:ticketId/acknowledge',
+        async (request, reply) => {
+          const { ticketId } = request.params;
+          const { by } = AcknowledgeRequestSchema.parse(request.body ?? {});
+          if (!store.getTicket(ticketId)) {
+            return notFound(reply, request.url, `Ticket "${ticketId}"`);
+          }
+          return { ticketId, acknowledgedEscalations: worker.acknowledge(ticketId, by ?? null) };
+        },
+      );
 
       api.get('/deliveries', async (request) => ({
         deliveries: store

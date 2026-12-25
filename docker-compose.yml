@@ -53,6 +53,8 @@ services:
       WORKER_DB_PATH: /app/data/worker.db
       WORKER_API_TOKEN: ${WORKER_API_TOKEN:-}
       WEBHOOK_URL: ${WEBHOOK_URL:-}
+      WORKER_REMINDER_MINUTES: ${WORKER_REMINDER_MINUTES:-}
+      WORKER_REMINDER_LIMIT: ${WORKER_REMINDER_LIMIT:-}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
     volumes:
       - worker-data:/app/data
