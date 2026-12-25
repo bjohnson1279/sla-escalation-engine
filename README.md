@@ -52,6 +52,24 @@ By default a `PAUSED` ticket stops both the first-response and resolution clocks
 
 Metrics left out default to `PAUSE`, so existing policies keep their behavior and digest. A `FIRST_RESPONSE` event is accepted while a ticket is paused.
 
+### Holidays and special hours
+
+List one-off closures in `holidays`, and yearly ones in `holidayRules` so a calendar never runs out of dates. `specialHours` replaces the hours of a single date, for example an early close:
+
+```json
+{
+  "holidays": ["2027-06-14"],
+  "holidayRules": [
+    { "type": "FIXED_DATE", "name": "Christmas Day", "month": 12, "day": 25, "weekendObservance": "NEXT_WEEKDAY" },
+    { "type": "NTH_WEEKDAY", "name": "Thanksgiving Day", "month": 11, "weekday": "THU", "nth": 4 },
+    { "type": "EASTER", "name": "Good Friday", "offsetDays": -2 }
+  ],
+  "specialHours": [{ "date": "2026-12-24", "windows": [{ "start": "09:00", "end": "12:00" }] }]
+}
+```
+
+`weekendObservance` moves a holiday that falls on a weekend: `NEAREST_WEEKDAY` (US convention) or `NEXT_WEEKDAY` (UK substitute days). Use `"nth": -1` for the last weekday of a month. `specialHours` also overrides a rule-based holiday on that date.
+
 ### HTTP API Endpoints
 
 - `GET /health` & `GET /api/v1/health`

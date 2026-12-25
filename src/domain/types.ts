@@ -7,6 +7,49 @@ export interface TimeWindow {
   end: string;
 }
 
+/**
+ * Where a fixed-date holiday is observed when it falls on a Saturday or Sunday.
+ * - NONE: stays on its own date (default).
+ * - NEAREST_WEEKDAY: Saturday moves to Friday, Sunday to Monday (US federal convention).
+ * - NEXT_WEEKDAY: moves to the next weekday that is not already a holiday (UK substitute days).
+ */
+export type WeekendObservance = 'NONE' | 'NEAREST_WEEKDAY' | 'NEXT_WEEKDAY';
+
+/** A holiday that recurs every year. */
+export type HolidayRule =
+  | {
+      type: 'FIXED_DATE';
+      name: string;
+      /** 1-12. */
+      month: number;
+      day: number;
+      weekendObservance?: WeekendObservance;
+    }
+  | {
+      type: 'NTH_WEEKDAY';
+      name: string;
+      /** 1-12. */
+      month: number;
+      weekday: Weekday;
+      /** 1-4, or -1 for the last one in the month. */
+      nth: number;
+      /** Days to add to the matched date (e.g. 1 for the day after Thanksgiving). */
+      offsetDays?: number;
+    }
+  | {
+      type: 'EASTER';
+      name: string;
+      /** Days from Easter Sunday (e.g. -2 for Good Friday, 1 for Easter Monday). */
+      offsetDays: number;
+    };
+
+/** Replaces the normal hours of one local date, e.g. an early close on Christmas Eve. */
+export interface SpecialHours {
+  /** Local calendar date ("YYYY-MM-DD"). */
+  date: string;
+  windows: TimeWindow[];
+}
+
 export interface BusinessCalendar {
   id: string;
   name: string;
@@ -18,6 +61,13 @@ export interface BusinessCalendar {
   holidays: string[];
   /** Optional additional local blackout dates ("YYYY-MM-DD"). */
   blackoutDates?: string[];
+  /** Optional holidays that recur every year, so the calendar does not run out of dates. */
+  holidayRules?: HolidayRule[];
+  /**
+   * Optional hours for single dates. They take precedence over weeklyWindows and
+   * holidayRules; a date listed in holidays or blackoutDates cannot also have special hours.
+   */
+  specialHours?: SpecialHours[];
 }
 
 export type SlaMetric = 'FIRST_RESPONSE' | 'RESOLUTION';

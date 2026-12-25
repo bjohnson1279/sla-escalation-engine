@@ -11,19 +11,16 @@ export const US_EASTERN_STANDARD_CALENDAR: BusinessCalendar = {
     THU: [{ start: '09:00', end: '17:00' }],
     FRI: [{ start: '09:00', end: '17:00' }],
   },
-  holidays: [
-    '2025-01-01',
-    '2025-01-20',
-    '2025-05-26',
-    '2025-07-04',
-    '2025-09-01',
-    '2025-11-27',
-    '2025-11-28',
-    '2025-12-25',
-    '2026-01-01',
-    '2026-07-03',
-    '2026-11-26',
-    '2026-12-25',
+  holidays: [],
+  holidayRules: [
+    { type: 'FIXED_DATE', name: "New Year's Day", month: 1, day: 1, weekendObservance: 'NEAREST_WEEKDAY' },
+    { type: 'NTH_WEEKDAY', name: 'Martin Luther King Jr. Day', month: 1, weekday: 'MON', nth: 3 },
+    { type: 'NTH_WEEKDAY', name: 'Memorial Day', month: 5, weekday: 'MON', nth: -1 },
+    { type: 'FIXED_DATE', name: 'Independence Day', month: 7, day: 4, weekendObservance: 'NEAREST_WEEKDAY' },
+    { type: 'NTH_WEEKDAY', name: 'Labor Day', month: 9, weekday: 'MON', nth: 1 },
+    { type: 'NTH_WEEKDAY', name: 'Thanksgiving Day', month: 11, weekday: 'THU', nth: 4 },
+    { type: 'NTH_WEEKDAY', name: 'Day after Thanksgiving', month: 11, weekday: 'THU', nth: 4, offsetDays: 1 },
+    { type: 'FIXED_DATE', name: 'Christmas Day', month: 12, day: 25, weekendObservance: 'NEAREST_WEEKDAY' },
   ],
   blackoutDates: [],
 };
@@ -56,22 +53,24 @@ export const UK_LONDON_BUSINESS_CALENDAR: BusinessCalendar = {
     THU: [{ start: '08:30', end: '17:30' }],
     FRI: [{ start: '08:30', end: '17:30' }],
   },
-  holidays: [
-    '2025-01-01',
-    '2025-04-18',
-    '2025-04-21',
-    '2025-05-05',
-    '2025-05-26',
-    '2025-08-25',
-    '2025-12-25',
-    '2025-12-26',
+  holidays: [],
+  // England and Wales bank holidays. One-off bank holidays go in `holidays`.
+  holidayRules: [
+    { type: 'FIXED_DATE', name: "New Year's Day", month: 1, day: 1, weekendObservance: 'NEXT_WEEKDAY' },
+    { type: 'EASTER', name: 'Good Friday', offsetDays: -2 },
+    { type: 'EASTER', name: 'Easter Monday', offsetDays: 1 },
+    { type: 'NTH_WEEKDAY', name: 'Early May bank holiday', month: 5, weekday: 'MON', nth: 1 },
+    { type: 'NTH_WEEKDAY', name: 'Spring bank holiday', month: 5, weekday: 'MON', nth: -1 },
+    { type: 'NTH_WEEKDAY', name: 'Summer bank holiday', month: 8, weekday: 'MON', nth: -1 },
+    { type: 'FIXED_DATE', name: 'Christmas Day', month: 12, day: 25, weekendObservance: 'NEXT_WEEKDAY' },
+    { type: 'FIXED_DATE', name: 'Boxing Day', month: 12, day: 26, weekendObservance: 'NEXT_WEEKDAY' },
   ],
   blackoutDates: [],
 };
 
 export const STANDARD_US_BUSINESS_POLICY: SlaPolicyConfig = {
   id: 'standard-us-business',
-  version: '2025.1',
+  version: '2026.1',
   name: 'Standard US Business-Hours SLA (Illustrative)',
   description:
     'Illustrative engineering model for standard support queues operating Mon-Fri 09:00-17:00 America/New_York.',
@@ -167,7 +166,7 @@ export const ENTERPRISE_24X7_CRITICAL_POLICY: SlaPolicyConfig = {
 
 export const EU_LONDON_BUSINESS_POLICY: SlaPolicyConfig = {
   id: 'eu-london-business',
-  version: '2025.1',
+  version: '2026.1',
   name: 'EU/UK London Business-Hours SLA (Illustrative)',
   description:
     'Illustrative engineering model for EMEA support queues operating Mon-Fri 08:30-17:30 Europe/London.',
