@@ -17,6 +17,46 @@ export const TimeWindowSchema = z.object({
 
 export const WeekdaySchema = z.enum(['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN']);
 
+const LocalDateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD');
+const MonthSchema = z.number().int().min(1).max(12);
+const OffsetDaysSchema = z.number().int().min(-60).max(60);
+
+export const HolidayRuleSchema = z.discriminatedUnion('type', [
+  z
+    .object({
+      type: z.literal('FIXED_DATE'),
+      name: z.string().min(1),
+      month: MonthSchema,
+      day: z.number().int().min(1).max(31),
+      weekendObservance: z.enum(['NONE', 'NEAREST_WEEKDAY', 'NEXT_WEEKDAY']).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('NTH_WEEKDAY'),
+      name: z.string().min(1),
+      month: MonthSchema,
+      weekday: WeekdaySchema,
+      nth: z.union([z.literal(-1), z.number().int().min(1).max(4)]),
+      offsetDays: OffsetDaysSchema.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('EASTER'),
+      name: z.string().min(1),
+      offsetDays: OffsetDaysSchema,
+    })
+    .strict(),
+]);
+
+export const SpecialHoursSchema = z
+  .object({
+    date: LocalDateSchema,
+    windows: z.array(TimeWindowSchema).min(1),
+  })
+  .strict();
+
 export const BusinessCalendarSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
@@ -30,10 +70,10 @@ export const BusinessCalendarSchema = z.object({
     SAT: z.array(TimeWindowSchema).optional(),
     SUN: z.array(TimeWindowSchema).optional(),
   }),
-  holidays: z.array(z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD')).default([]),
-  blackoutDates: z
-    .array(z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD'))
-    .optional(),
+  holidays: z.array(LocalDateSchema).default([]),
+  blackoutDates: z.array(LocalDateSchema).optional(),
+  holidayRules: z.array(HolidayRuleSchema).optional(),
+  specialHours: z.array(SpecialHoursSchema).optional(),
 });
 
 export const SlaMilestoneSchema = z.object({

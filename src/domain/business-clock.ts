@@ -1,5 +1,6 @@
 import { DateTime } from 'luxon';
 import { InvalidCalendarError } from './errors.js';
+import { createHolidayLookup, validateHolidayRules } from './holiday-rules.js';
 import { formatUtcIso, parseUtcIsoTimestamp } from './timestamps.js';
 import type { ActiveInterval, BusinessCalendar, TimeWindow, Weekday } from './types.js';
 
@@ -52,6 +53,29 @@ function parseTimeToMinutes(raw: string, fieldName: string): number {
 
 function roundMinutes(value: number): number {
   return Number(value.toFixed(6));
+}
+
+function validateWindows(windows: readonly TimeWindow[], label: string): void {
+  const parsedRanges = windows.map((win) => {
+    const start = parseTimeToMinutes(win.start, `${label}.start`);
+    const end = parseTimeToMinutes(win.end, `${label}.end`);
+    if (end <= start) {
+      throw new InvalidCalendarError(
+        `Window end "${win.end}" must be after start "${win.start}" on ${label}.`,
+        { day: label, window: win },
+      );
+    }
+    return { start, end };
+  });
+
+  parsedRanges.sort((a, b) => a.start - b.start);
+  for (let i = 1; i < parsedRanges.length; i++) {
+    if (parsedRanges[i]!.start < parsedRanges[i - 1]!.end) {
+      throw new InvalidCalendarError(`Overlapping business windows detected on ${label}.`, {
+        day: label,
+      });
+    }
+  }
 }
 
 function buildWindowBounds(
@@ -112,30 +136,8 @@ export class BusinessClock {
         continue;
       }
 
-      const parsedRanges: Array<{ start: number; end: number }> = [];
-      for (const win of windows) {
-        const startMin = parseTimeToMinutes(win.start, `${day}.start`);
-        const endMin = parseTimeToMinutes(win.end, `${day}.end`);
-        if (endMin <= startMin) {
-          throw new InvalidCalendarError(
-            `Window end "${win.end}" must be after start "${win.start}" on ${day}.`,
-            { day, window: win },
-          );
-        }
-        parsedRanges.push({ start: startMin, end: endMin });
-        hasAtLeastOneWindow = true;
-      }
-
-      parsedRanges.sort((a, b) => a.start - b.start);
-      for (let i = 1; i < parsedRanges.length; i++) {
-        const prev = parsedRanges[i - 1]!;
-        const curr = parsedRanges[i]!;
-        if (curr.start < prev.end) {
-          throw new InvalidCalendarError(`Overlapping business windows detected on ${day}.`, {
-            day,
-          });
-        }
-      }
+      validateWindows(windows, day);
+      hasAtLeastOneWindow = true;
     }
 
     if (!hasAtLeastOneWindow) {
@@ -150,6 +152,37 @@ export class BusinessClock {
           { date: dateStr },
         );
       }
+    }
+
+    validateHolidayRules(calendar.holidayRules ?? []);
+
+    const closedDates = new Set(allDates);
+    const specialDates = new Set<string>();
+    for (const special of calendar.specialHours ?? []) {
+      const { date } = special;
+      if (!LOCAL_DATE_REGEX.test(date) || !DateTime.fromISO(date, { zone: 'utc' }).isValid) {
+        throw new InvalidCalendarError(
+          `Invalid specialHours date "${date}"; expected YYYY-MM-DD.`,
+          { date },
+        );
+      }
+      if (specialDates.has(date)) {
+        throw new InvalidCalendarError(`Duplicate specialHours entry for ${date}.`, { date });
+      }
+      if (closedDates.has(date)) {
+        throw new InvalidCalendarError(
+          `${date} is listed as a holiday/blackout date and cannot also have specialHours.`,
+          { date },
+        );
+      }
+      if (special.windows.length === 0) {
+        throw new InvalidCalendarError(
+          `specialHours for ${date} needs at least one window; use holidays or blackoutDates for a full closure.`,
+          { date },
+        );
+      }
+      specialDates.add(date);
+      validateWindows(special.windows, date);
     }
   }
 
@@ -178,6 +211,9 @@ export class BusinessClock {
       ...(calendar.blackoutDates ?? []),
     ]);
 
+    const isRuleHoliday = createHolidayLookup(calendar.holidayRules ?? []);
+    const specialHours = new Map((calendar.specialHours ?? []).map((s) => [s.date, s.windows]));
+
     const startLocal = startUtc.setZone(calendar.timezone);
     const endLocal = endUtc.setZone(calendar.timezone);
 
@@ -194,11 +230,13 @@ export class BusinessClock {
       const dayOverlapEnd = Math.min(nextDayStart.toMillis(), endMs);
 
       if (dayOverlapEnd > dayOverlapStart) {
-        if (excludedDates.has(dateLocal)) {
+        const specialWindows = specialHours.get(dateLocal);
+        if (excludedDates.has(dateLocal) || (!specialWindows && isRuleHoliday(dateLocal))) {
           holidayDatesSkipped.push(dateLocal);
         } else {
           const weekday = LUXON_WEEKDAY_MAP[dayCursor.weekday];
-          const windows = weekday ? (calendar.weeklyWindows[weekday] ?? []) : [];
+          const windows =
+            specialWindows ?? (weekday ? (calendar.weeklyWindows[weekday] ?? []) : []);
           const sortedWindows = [...windows].sort(
             (a, b) => parseTimeToMinutes(a.start, 'start') - parseTimeToMinutes(b.start, 'start'),
           );
