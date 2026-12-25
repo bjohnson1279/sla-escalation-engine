@@ -10,6 +10,7 @@ import {
   DiffSlaPoliciesRequestSchema,
   EvaluateBatchSlaRequestSchema,
   EvaluateSlaRequestSchema,
+  SlaEvaluationInputSchema,
 } from '../../application/schemas.js';
 import {
   EvaluateBatchSlaResponseSchema,
@@ -61,6 +62,22 @@ function jsonSchema(schema: ZodType): Record<string, unknown> {
     unrepresentable: 'any',
   }) as Record<string, unknown>;
   return rest;
+}
+
+/**
+ * Batch and diff validate tickets one by one, so their request schemas accept any item.
+ * The docs still show what a ticket should look like.
+ */
+function jsonSchemaWithTickets(schema: ZodType): Record<string, unknown> {
+  const body = jsonSchema(schema);
+  const properties = body.properties as Record<string, Record<string, unknown>>;
+  return {
+    ...body,
+    properties: {
+      ...properties,
+      tickets: { ...properties.tickets, items: jsonSchema(SlaEvaluationInputSchema) },
+    },
+  };
 }
 
 const problemSchema = jsonSchema(ProblemDetailsSchema);
@@ -235,7 +252,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           schema: {
             tags: ['SLA'],
             summary: 'Evaluate a batch of tickets with isolated per-ticket validation and domain errors',
-            body: jsonSchema(EvaluateBatchSlaRequestSchema),
+            body: jsonSchemaWithTickets(EvaluateBatchSlaRequestSchema),
             response: {
               200: {
                 description: 'Per-ticket results',
@@ -257,7 +274,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           schema: {
             tags: ['SLA'],
             summary: 'Replay historical tickets against baseline and candidate SLA policies',
-            body: jsonSchema(DiffSlaPoliciesRequestSchema),
+            description:
+              'Tickets that cannot be evaluated are listed in failedTickets and left out of the counts.',
+            body: jsonSchemaWithTickets(DiffSlaPoliciesRequestSchema),
             response: {
               200: { description: 'Policy diff summary', ...jsonSchema(SlaPolicyDiffSummarySchema) },
               ...problemResponses,

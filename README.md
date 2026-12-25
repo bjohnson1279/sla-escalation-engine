@@ -6,7 +6,7 @@ Pure, deterministic, stateless SLA and business-hours escalation engine built wi
 
 - **`src/domain/`**: Zero I/O, timer, HTTP, database, or filesystem imports.
   - `BusinessClock`: Exact business-minute calculations across IANA timezones (`luxon`), DST spring-forward/fall-back transitions, per-weekday windows, and holiday/blackout dates.
-  - `SlaStateMachine`: Strict ticket lifecycle transition validation (`OPENED`, `ASSIGNED`, `PAUSED`, `RESUMED`, `FIRST_RESPONSE`, `RESOLVED`, `REOPENED`), explicit UTC ISO-8601 enforcement (rejects offset-less strings), and idempotent `eventKey` deduplication.
+  - `SlaStateMachine`: Ticket lifecycle transition validation in timestamp order (`OPENED`, `ASSIGNED`, `PAUSED`, `RESUMED`, `FIRST_RESPONSE`, `RESOLVED`, `REOPENED`), explicit UTC ISO-8601 enforcement (rejects offset-less strings), and idempotent `eventKey` deduplication.
   - `EscalationEngine`: Data-driven multi-tier warning/breach evaluation, itemized `AuditEntry[]` traces, SHA-256 `evaluationId` & `policyDigest`, and retroactive policy `diff()`.
 - **`src/application/`**: Use cases (`EvaluateSlaUseCase`, `EvaluateBatchSlaUseCase`, `DiffSlaPoliciesUseCase`) and Zod schemas.
 - **`src/infrastructure/http/`**: Fastify REST API with `@fastify/swagger` + `@fastify/swagger-ui` (`/docs`) and RFC 7807 (`application/problem+json`) error responses (`400` validation, `422` domain invariant/transition errors).
@@ -41,6 +41,14 @@ const result = evaluateSla(
 ### Milestone projection
 
 Every evaluation includes `metricClocks` (whether each metric's clock is running, stopped, or paused), `pendingMilestones` (untriggered milestones with `remainingBusinessMinutes` and a projected `dueAtUtc`), and `nextMilestone` (the earliest one with a running clock). A caller can schedule a single re-evaluation at `nextMilestone.dueAtUtc` instead of polling. `dueAtUtc` is `null` while a metric's clock is paused.
+
+### Event feeds
+
+Events can arrive in any order: they are deduplicated by `eventKey` (first delivery wins) and replayed by timestamp. `ASSIGNED` is accepted at any point after `OPENED`, and only the first `FIRST_RESPONSE` counts. The audit trace records what happened as `EVENT_DEDUPLICATED`, `EVENT_REORDERED` and `EVENT_IGNORED`. Sequences that make no sense even in time order, such as `RESUMED` on a ticket that isn't paused, are still rejected with a 422.
+
+`evaluationId` hashes the events as delivered, so the same events in a different order get a different ID.
+
+In `/sla/diff`, tickets that can't be evaluated are listed in `failedTickets` and left out of the counts. `comparedTickets` is the number that were compared.
 
 ### Per-metric pause behavior
 
@@ -81,7 +89,7 @@ List one-off closures in `holidays`, and yearly ones in `holidayRules` so a cale
 
 #### Request limits
 
-Evaluation is synchronous, so the API and MCP server cap the work in one request. Going over returns a 422 with code `REQUEST_LIMIT_EXCEEDED`; in a batch, a single over-long ticket fails only its own result.
+Evaluation is synchronous, so the API and MCP server cap the work in one request. Going over returns a 422 with code `REQUEST_LIMIT_EXCEEDED`; in a batch or diff, a single over-long ticket fails on its own.
 
 | Limit | Default |
 | --- | --- |

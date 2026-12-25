@@ -54,13 +54,29 @@ export class SlaStateMachine {
     let activeStartUtc: string | null = null;
     let pauseStartUtc: string | null = null;
     let pauseReason: string | null = null;
-    let lastAppliedMs: number | null = null;
 
-    for (const item of parsedEvents) {
-      const { event, utc, ms } = item;
+    // Mark duplicates and late deliveries in delivery order: the first delivery of an eventKey wins.
+    let latestDeliveredMs = -Infinity;
+    const deliveries = parsedEvents.map((item) => {
+      const duplicate = seenKeys.has(item.event.eventKey);
+      seenKeys.add(item.event.eventKey);
+      const late = !duplicate && item.ms < latestDeliveredMs;
+      if (duplicate) {
+        deduplicatedEventKeys.push(item.event.eventKey);
+      } else if (item.ms <= asOfMs) {
+        latestDeliveredMs = Math.max(latestDeliveredMs, item.ms);
+      }
+      return { ...item, duplicate, late };
+    });
 
-      if (seenKeys.has(event.eventKey)) {
-        deduplicatedEventKeys.push(event.eventKey);
+    // Replay by timestamp. OPENED goes first on a tie; other ties keep their delivery order.
+    deliveries.sort(
+      (a, b) =>
+        a.ms - b.ms || Number(b.event.type === 'OPENED') - Number(a.event.type === 'OPENED'),
+    );
+
+    for (const { event, utc, ms, duplicate, late } of deliveries) {
+      if (duplicate) {
         auditEntries.push({
           type: 'EVENT_DEDUPLICATED',
           timestampUtc: utc,
@@ -69,17 +85,16 @@ export class SlaStateMachine {
         });
         continue;
       }
-      seenKeys.add(event.eventKey);
-
       if (ms > asOfMs) {
         continue;
       }
-
-      if (lastAppliedMs !== null && ms < lastAppliedMs) {
-        throw new InvalidStateTransitionError(
-          `Event "${event.eventKey}" (${event.type}) at ${utc} precedes a previously applied event.`,
-          { eventKey: event.eventKey, type: event.type, timestampUtc: utc },
-        );
+      if (late) {
+        auditEntries.push({
+          type: 'EVENT_REORDERED',
+          timestampUtc: utc,
+          message: `Event "${event.eventKey}" (${event.type}) was delivered after a later event and applied by its timestamp.`,
+          details: { eventKey: event.eventKey, type: event.type },
+        });
       }
 
       switch (event.type) {
@@ -97,7 +112,8 @@ export class SlaStateMachine {
         }
 
         case 'ASSIGNED': {
-          if (state !== 'OPEN') {
+          // Reassignment is allowed at any point after opening and never moves a clock.
+          if (state === 'NEW') {
             throw new InvalidStateTransitionError(
               `Cannot apply ASSIGNED when ticket is in state "${state}".`,
               { currentState: state, eventKey: event.eventKey },
@@ -107,16 +123,23 @@ export class SlaStateMachine {
         }
 
         case 'FIRST_RESPONSE': {
+          if (firstResponseAtUtc !== null) {
+            auditEntries.push({
+              type: 'EVENT_IGNORED',
+              timestampUtc: utc,
+              message: `Ignored FIRST_RESPONSE event "${event.eventKey}": first response was already recorded at ${firstResponseAtUtc}.`,
+              details: {
+                eventKey: event.eventKey,
+                type: event.type,
+                existingFirstResponseAtUtc: firstResponseAtUtc,
+              },
+            });
+            continue;
+          }
           if (state !== 'OPEN' && state !== 'PAUSED') {
             throw new InvalidStateTransitionError(
               `Cannot apply FIRST_RESPONSE when ticket is in state "${state}".`,
               { currentState: state, eventKey: event.eventKey },
-            );
-          }
-          if (firstResponseAtUtc !== null) {
-            throw new InvalidStateTransitionError(
-              `FIRST_RESPONSE was already recorded at ${firstResponseAtUtc}.`,
-              { eventKey: event.eventKey, existingFirstResponseAtUtc: firstResponseAtUtc },
             );
           }
           firstResponseAtUtc = utc;
@@ -212,7 +235,6 @@ export class SlaStateMachine {
         }
       }
 
-      lastAppliedMs = ms;
       auditEntries.push({
         type: 'EVENT_APPLIED',
         timestampUtc: utc,

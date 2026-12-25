@@ -1,17 +1,9 @@
-import { ZodError } from 'zod';
 import { DEFAULT_POLICIES } from '../domain/default-policies.js';
-import { DomainError } from '../domain/errors.js';
 import { EscalationEngine } from '../domain/escalation-engine.js';
-import type { SlaEvaluation, SlaEvaluationInput, SlaPolicyConfig } from '../domain/types.js';
+import type { SlaEvaluation, SlaPolicyConfig } from '../domain/types.js';
 import { EvaluateSlaUseCase } from './evaluate-sla.use-case.js';
-import {
-  assertTicketCount,
-  assertTicketSpan,
-  assertTotalTicketDays,
-  ticketSpanDays,
-  type RequestLimits,
-} from './request-limits.js';
-import { SlaEvaluationInputSchema } from './schemas.js';
+import type { RequestLimits } from './request-limits.js';
+import { describeTicketError, intakeTickets, type TicketErrorBody } from './ticket-intake.js';
 
 export interface BatchTicketSuccess {
   index: number;
@@ -24,11 +16,7 @@ export interface BatchTicketFailure {
   index: number;
   ticketId: string | null;
   ok: false;
-  error: {
-    code: string;
-    message: string;
-    details?: Record<string, unknown>;
-  };
+  error: TicketErrorBody;
 }
 
 export type BatchTicketResult = BatchTicketSuccess | BatchTicketFailure;
@@ -63,74 +51,20 @@ export class EvaluateBatchSlaUseCase {
   public execute(command: EvaluateBatchSlaCommand): EvaluateBatchSlaResult {
     const policy = this.singleUseCase.resolvePolicy(command.policyId, command.policy);
     const prepared = EscalationEngine.preparePolicy(policy);
-    if (this.limits) {
-      this.assertWithinLimits(command.tickets, this.limits);
-    }
 
-    const results: BatchTicketResult[] = [];
-    let succeeded = 0;
-    let failed = 0;
-
-    for (let index = 0; index < command.tickets.length; index++) {
-      const rawTicket = command.tickets[index];
-      const rawTicketId =
-        rawTicket !== null &&
-        typeof rawTicket === 'object' &&
-        'ticketId' in rawTicket &&
-        typeof (rawTicket as { ticketId?: unknown }).ticketId === 'string'
-          ? (rawTicket as { ticketId: string }).ticketId
-          : null;
-
-      try {
-        const parsed = SlaEvaluationInputSchema.parse(rawTicket);
-        if (this.limits) {
-          assertTicketSpan(parsed, this.limits);
-        }
-        const evaluation = EscalationEngine.evaluatePrepared(parsed, prepared);
-        results.push({
-          index,
-          ticketId: parsed.ticketId,
-          ok: true,
-          evaluation,
-        });
-        succeeded++;
-      } catch (err) {
-        failed++;
-        if (err instanceof DomainError) {
-          results.push({
-            index,
-            ticketId: rawTicketId,
-            ok: false,
-            error: {
-              code: err.code,
-              message: err.message,
-              ...(err.details ? { details: err.details } : {}),
-            },
-          });
-        } else if (err instanceof ZodError) {
-          results.push({
-            index,
-            ticketId: rawTicketId,
-            ok: false,
-            error: {
-              code: 'VALIDATION_ERROR',
-              message: err.issues.map((i) => `${i.path.join('.') || 'ticket'}: ${i.message}`).join('; '),
-              details: { issues: err.issues },
-            },
-          });
-        } else {
-          results.push({
-            index,
-            ticketId: rawTicketId,
-            ok: false,
-            error: {
-              code: 'UNEXPECTED_ERROR',
-              message: err instanceof Error ? err.message : String(err),
-            },
-          });
-        }
+    const results = intakeTickets(command.tickets, this.limits).map((item): BatchTicketResult => {
+      if (!item.ok) {
+        return item;
       }
-    }
+      const { index, ticket } = item;
+      try {
+        const evaluation = EscalationEngine.evaluatePrepared(ticket, prepared);
+        return { index, ticketId: ticket.ticketId, ok: true, evaluation };
+      } catch (err) {
+        return { index, ticketId: ticket.ticketId, ok: false, error: describeTicketError(err) };
+      }
+    });
+    const succeeded = results.filter((r) => r.ok).length;
 
     return {
       policyId: policy.id,
@@ -138,22 +72,9 @@ export class EvaluateBatchSlaUseCase {
       summary: {
         total: command.tickets.length,
         succeeded,
-        failed,
+        failed: results.length - succeeded,
       },
       results,
     };
-  }
-
-  /** Limits on the whole request. A single over-long ticket only fails on its own result. */
-  private assertWithinLimits(tickets: readonly unknown[], limits: RequestLimits): void {
-    assertTicketCount(tickets.length, limits);
-    const evaluable: SlaEvaluationInput[] = [];
-    for (const ticket of tickets) {
-      const parsed = SlaEvaluationInputSchema.safeParse(ticket);
-      if (parsed.success && ticketSpanDays(parsed.data) <= limits.maxTicketSpanDays) {
-        evaluable.push(parsed.data);
-      }
-    }
-    assertTotalTicketDays(evaluable, limits);
   }
 }

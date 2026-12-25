@@ -1,20 +1,17 @@
 import { DEFAULT_POLICIES } from '../domain/default-policies.js';
 import { EscalationEngine } from '../domain/escalation-engine.js';
-import type { SlaEvaluationInput, SlaPolicyConfig, SlaPolicyDiffSummary } from '../domain/types.js';
+import type { SlaPolicyConfig, SlaPolicyDiffSummary, TicketDiffFailure } from '../domain/types.js';
 import { EvaluateSlaUseCase } from './evaluate-sla.use-case.js';
-import {
-  assertTicketCount,
-  assertTicketSpan,
-  assertTotalTicketDays,
-  type RequestLimits,
-} from './request-limits.js';
+import type { RequestLimits } from './request-limits.js';
+import { intakeTickets } from './ticket-intake.js';
 
 export interface DiffSlaPoliciesCommand {
   baselinePolicyId?: string;
   baselinePolicy?: SlaPolicyConfig;
   candidatePolicyId?: string;
   candidatePolicy?: SlaPolicyConfig;
-  tickets: SlaEvaluationInput[];
+  /** Validated one by one; tickets that fail are reported in failedTickets. */
+  tickets: unknown[];
 }
 
 export class DiffSlaPoliciesUseCase {
@@ -34,14 +31,25 @@ export class DiffSlaPoliciesUseCase {
       command.candidatePolicy,
     );
 
-    if (this.limits) {
-      assertTicketCount(command.tickets.length, this.limits);
-      for (const ticket of command.tickets) {
-        assertTicketSpan(ticket, this.limits);
-      }
-      assertTotalTicketDays(command.tickets, this.limits);
-    }
+    const intake = intakeTickets(command.tickets, this.limits);
+    const valid = intake.flatMap((item) => (item.ok ? [item] : []));
+    const summary = EscalationEngine.diff(
+      valid.map((item) => item.ticket),
+      baseline,
+      candidate,
+    );
 
-    return EscalationEngine.diff(command.tickets, baseline, candidate);
+    const failedTickets: TicketDiffFailure[] = [
+      ...intake.flatMap((item) =>
+        item.ok ? [] : [{ index: item.index, ticketId: item.ticketId, error: item.error }],
+      ),
+      // The engine only saw the valid tickets, so map its positions back to the request's.
+      ...summary.failedTickets.map((failure) => ({
+        ...failure,
+        index: valid[failure.index]!.index,
+      })),
+    ].sort((a, b) => a.index - b.index);
+
+    return { ...summary, totalTickets: command.tickets.length, failedTickets };
   }
 }
