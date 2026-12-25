@@ -1,7 +1,7 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
-import { z, ZodError, type ZodType } from 'zod';
+import { z, type ZodType } from 'zod';
 import { DiffSlaPoliciesUseCase } from '../../application/diff-sla-policies.use-case.js';
 import { EvaluateBatchSlaUseCase } from '../../application/evaluate-batch-sla.use-case.js';
 import { EvaluateSlaUseCase } from '../../application/evaluate-sla.use-case.js';
@@ -21,32 +21,15 @@ import {
   SlaPolicyDiffSummarySchema,
 } from '../../application/response-schemas.js';
 import { DEFAULT_POLICIES } from '../../domain/default-policies.js';
-import { DomainError } from '../../domain/errors.js';
 import { EscalationEngine } from '../../domain/escalation-engine.js';
 import type { SlaPolicyConfig } from '../../domain/types.js';
+import { registerProblemHandler } from './problem-details.js';
 
 export interface BuildAppOptions {
   policies?: readonly SlaPolicyConfig[];
   logger?: boolean;
   /** Overrides for the default per-request work limits. */
   limits?: Partial<RequestLimits>;
-}
-
-interface ProblemDetails {
-  type: string;
-  title: string;
-  status: number;
-  detail: string;
-  instance: string;
-  code: string;
-  details?: Record<string, unknown>;
-}
-
-function sendProblem(
-  reply: { code: (s: number) => { header: (k: string, v: string) => { send: (body: ProblemDetails) => unknown } } },
-  problem: ProblemDetails,
-) {
-  return reply.code(problem.status).header('content-type', 'application/problem+json').send(problem);
 }
 
 /**
@@ -127,44 +110,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     },
   });
 
-  app.setErrorHandler((error, request, reply) => {
-    if (error instanceof ZodError) {
-      return sendProblem(reply, {
-        type: 'https://sla-escalation-engine.local/problems/validation-error',
-        title: 'Validation Error',
-        status: 400,
-        detail: error.issues
-          .map((issue) => `${issue.path.join('.') || 'body'}: ${issue.message}`)
-          .join('; '),
-        instance: request.url,
-        code: 'VALIDATION_ERROR',
-        details: { issues: error.issues },
-      });
-    }
-
-    if (error instanceof DomainError) {
-      return sendProblem(reply, {
-        type: `https://sla-escalation-engine.local/problems/${error.code.toLowerCase().replace(/_/g, '-')}`,
-        title: error.name,
-        status: error.httpStatus,
-        detail: error.message,
-        instance: request.url,
-        code: error.code,
-        ...(error.details ? { details: error.details } : {}),
-      });
-    }
-
-    const fastifyErr = error as { statusCode?: number; message?: string; code?: string };
-    const status = fastifyErr.statusCode && fastifyErr.statusCode >= 400 ? fastifyErr.statusCode : 500;
-    return sendProblem(reply, {
-      type: 'https://sla-escalation-engine.local/problems/request-error',
-      title: status === 400 ? 'Bad Request' : 'Internal Server Error',
-      status,
-      detail: fastifyErr.message ?? 'Unexpected server error.',
-      instance: request.url,
-      code: fastifyErr.code ?? (status === 400 ? 'BAD_REQUEST' : 'INTERNAL_ERROR'),
-    });
-  });
+  registerProblemHandler(app);
 
   const healthPayload = () => ({
     status: 'ok',

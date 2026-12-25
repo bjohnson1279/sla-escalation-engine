@@ -11,6 +11,7 @@ Pure, deterministic, stateless SLA and business-hours escalation engine built wi
 - **`src/application/`**: Use cases (`EvaluateSlaUseCase`, `EvaluateBatchSlaUseCase`, `DiffSlaPoliciesUseCase`) and Zod schemas.
 - **`src/infrastructure/http/`**: Fastify REST API with `@fastify/swagger` + `@fastify/swagger-ui` (`/docs`) and RFC 7807 (`application/problem+json`) error responses (`400` validation, `422` domain invariant/transition errors).
 - **`src/infrastructure/mcp/`**: Read-only MCP `stdio` server exposing `list_sla_policies`, `evaluate_sla_status`, and `diff_sla_scenarios`.
+- **`src/infrastructure/worker/`**: Optional separate process that stores ticket events and sends a signed webhook when a milestone triggers. It is the only part that keeps state.
 
 ## Quick Start
 
@@ -128,12 +129,74 @@ Evaluation is synchronous, so the API and MCP server cap the work in one request
 
 Override them with `buildApp({ limits: { maxTickets: 5000 } })`. Direct library calls are not limited.
 
+### Escalation worker
+
+The engine only answers questions; the worker acts on the answers. Send it ticket events, and it sends one signed webhook for each warning or breach when it comes due.
+
+```bash
+export WEBHOOK_URL=https://example.com/hooks/sla
+export WEBHOOK_SECRET="whsec_$(openssl rand -base64 32)"
+export WORKER_API_TOKEN="$(openssl rand -hex 32)"
+npm run build && npm run worker
+
+curl -X POST http://127.0.0.1:3100/api/v1/tickets/TKT-1001/events \
+  -H "authorization: Bearer $WORKER_API_TOKEN" -H 'content-type: application/json' \
+  -d '{"policyId":"standard-us-business","events":[{"eventKey":"evt-1","type":"OPENED","timestamp":"2026-03-16T14:00:00Z"}]}'
+```
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /api/v1/tickets/:ticketId/events` | Add events. `policyId` is required the first time; sending another later switches the policy. Safe to repeat. |
+| `GET /api/v1/tickets/:ticketId` | Current evaluation, next check time and deliveries |
+| `GET /api/v1/deliveries?status=failed` | Deliveries, newest first. Also filters by `ticketId`; `limit` defaults to 100 |
+| `POST /api/v1/deliveries/:id/retry` | Send a `failed` or `skipped` delivery again |
+| `GET /health` | No token needed |
+
+If a batch of events makes no sense for the ticket, for example `RESUMED` arriving before its `PAUSED`, the whole batch is rejected with a 422 and nothing is stored. Send it again once the missing event has been delivered.
+
+**Webhooks** follow the [Standard Webhooks](https://www.standardwebhooks.com) spec (`webhook-id`, `webhook-timestamp` and `webhook-signature` headers), so receivers can verify them with an existing library. `data.milestone` holds the milestone, including its `notifyTarget`:
+
+```json
+{
+  "type": "sla.milestone.triggered",
+  "timestamp": "2026-03-16T15:00:00.000Z",
+  "data": {
+    "ticketId": "TKT-1001",
+    "policyId": "standard-us-business",
+    "slaStatus": "WARNING",
+    "milestone": { "milestoneId": "fr-warn-60", "severity": "WARNING", "escalationTier": 1, "notifyTarget": "support-tier-1-lead" }
+  }
+}
+```
+
+(Some fields are left out here.) What receivers can rely on:
+
+- Any 2xx response counts as delivered. Anything else, redirects included, is retried 9 times over about 16 hours and then marked `failed`.
+- A webhook can arrive more than once, for example after a crash, always with the same `webhook-id`. Use it to ignore repeats. Order is not guaranteed.
+- Each milestone is sent once per ticket. With `"reopenBehavior": "RESET"`, resolution milestones can be sent again after a reopen.
+- An unsent webhook is canceled if a late event means its milestone no longer applies. One that was already sent is not retracted.
+- Milestones that triggered more than 24 hours before the worker first noticed them are recorded as `skipped`, so importing old tickets doesn't send a flood.
+
+| Variable | Default | |
+| --- | --- | --- |
+| `WEBHOOK_URL`, `WEBHOOK_SECRET` | required | Where to send, and the signing secret (`whsec_` plus 24-64 base64-encoded bytes) |
+| `WORKER_API_TOKEN` | required | Bearer token for the worker's API, at least 24 characters |
+| `WORKER_POLICIES_FILE` | built-in policies | JSON array of policies |
+| `WORKER_DB_PATH` | `./data/worker.db` | SQLite file; keep it on a local disk that persists |
+| `WORKER_HOST`, `WORKER_PORT` | `127.0.0.1`, `3100` | |
+| `WORKER_POLL_MS` | `1000` | How often to look for due work |
+| `WORKER_MAX_LATE_HOURS` | `24` | Age after which a newly noticed milestone is `skipped` |
+
+Run one worker per database. Storage is SQLite through Node's built-in `node:sqlite`, which needs Node 22.13 or later and prints an experimental warning on Node 22. Resolved tickets and old deliveries are kept until you delete them.
+
 ### Docker
 
 ```bash
 docker compose up --build
 # Optional read-only MCP stdio container:
 docker compose --profile mcp run --rm -i mcp
+# Optional escalation worker (set the three variables above first):
+docker compose --profile worker up --build worker
 ```
 
 See [SLA_POLICY_NOTES.md](./SLA_POLICY_NOTES.md) regarding built-in illustrative calendars and escalation policies.

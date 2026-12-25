@@ -24,7 +24,8 @@ RUN npm ci --omit=dev && npm cache clean --force
 COPY --from=builder /app/dist ./dist
 COPY SLA_POLICY_NOTES.md ./
 
-RUN chown -R node:node /app
+# The escalation worker keeps its database in /app/data.
+RUN mkdir -p data && chown -R node:node /app
 USER node
 
 EXPOSE 3000
