@@ -20,6 +20,7 @@
     "typecheck": "tsc -p tsconfig.check.json",
     "lint": "eslint . --max-warnings 0",
     "build": "tsc",
+    "test:docker": "scripts/docker-smoke-test.sh",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
