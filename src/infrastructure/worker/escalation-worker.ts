@@ -130,10 +130,19 @@ export class EscalationWorker {
 
   /** Evaluate a stored ticket as of now without changing anything. */
   public evaluate(ticketId: string, policyId: string): SlaEvaluation {
-    const events = this.options.store.listEvents(ticketId);
+    return this.evaluateEvents(ticketId, policyId, this.options.store.listEvents(ticketId), this.now());
+  }
+
+  /** Evaluate any events as of a given time. Nothing is read from the store or changed. */
+  public evaluateEvents(
+    ticketId: string,
+    policyId: string,
+    events: TicketEvent[],
+    at: number,
+  ): SlaEvaluation {
     return this.options.engine.execute({
       policyId,
-      ticket: { ticketId, asOfUtc: evaluationTime(events, this.now()), events },
+      ticket: { ticketId, asOfUtc: evaluationTime(events, at), events },
     });
   }
 

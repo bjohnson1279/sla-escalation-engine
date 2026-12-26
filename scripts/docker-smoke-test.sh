@@ -12,7 +12,7 @@ WORKER_API_TOKEN=$(openssl rand -hex 32)
 WEBHOOK_SECRET="whsec_$(openssl rand -base64 32)"
 export WORKER_API_TOKEN WEBHOOK_SECRET
 # Nothing listens here: the ticket below has no milestone due, so nothing is sent.
-export WEBHOOK_URL=http://127.0.0.1:9/ SLACK_WEBHOOK_URL= WORKER_TARGETS_FILE=
+export WEBHOOK_URL=http://127.0.0.1:9/ SLACK_WEBHOOK_URL= WORKER_TARGETS_FILE= JIRA_CONFIG_FILE= JIRA_WEBHOOK_SECRET=
 
 api=http://127.0.0.1:$PORT
 worker=http://127.0.0.1:$WORKER_PORT
