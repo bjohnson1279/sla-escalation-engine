@@ -7,11 +7,13 @@ import {
   defaultTarget,
   findUnusedTargets,
   loadConfig,
+  loadJira,
   loadPolicies,
   loadTargets,
   type WebhookTarget,
 } from './config.js';
 import { EscalationWorker } from './escalation-worker.js';
+import { JiraConnector, registerJiraWebhook } from './jira.js';
 import { startLoop } from './loop.js';
 import { registerWorkerMetrics } from './metrics.js';
 import { createSlackSender, SLACK_GAP_MS } from './slack.js';
@@ -26,6 +28,7 @@ async function main(): Promise<void> {
   const policies = loadPolicies(config.WORKER_POLICIES_FILE);
   const targets = loadTargets(config.WORKER_TARGETS_FILE);
   const fallback = defaultTarget(config);
+  const jira = loadJira(config, policies);
   const engine = new EvaluateSlaUseCase(policies);
   const store = new WorkerStore(config.WORKER_DB_PATH);
   const app = Fastify({ logger: true });
@@ -57,6 +60,16 @@ async function main(): Promise<void> {
     targets: new Map([...targets].map(([name, target]) => [name, sender(target)])),
   });
   registerWorkerApi(app, { worker, store, apiToken: config.WORKER_API_TOKEN, registry });
+  if (jira) {
+    const connector = new JiraConnector({
+      config: jira.config,
+      policies,
+      worker,
+      store,
+      logger: app.log,
+    });
+    registerJiraWebhook(app, { connector, secret: jira.secret });
+  }
 
   // Policies may have changed while the worker was down.
   store.scheduleAllOpenTickets(Date.now());

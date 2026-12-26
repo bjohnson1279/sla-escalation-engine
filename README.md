@@ -244,6 +244,7 @@ If a batch of events makes no sense for the ticket, for example `RESUMED` arrivi
 | --- | --- | --- |
 | `WEBHOOK_URL`, `WEBHOOK_SECRET` | required, unless `SLACK_WEBHOOK_URL` is set | Where to send by default, and the signing secret (`whsec_` plus 24-64 base64-encoded bytes) |
 | `SLACK_WEBHOOK_URL` | none | Send to this Slack channel by default instead |
+| `JIRA_CONFIG_FILE`, `JIRA_WEBHOOK_SECRET` | none | Take events from [Jira](#jira). The secret needs at least 16 characters |
 | `WORKER_TARGETS_FILE` | none | JSON file of notify targets with their own URL |
 | `WORKER_API_TOKEN` | required | Bearer token for the worker's API, at least 24 characters |
 | `WORKER_POLICIES_FILE` | built-in policies | JSON array of policies |
@@ -258,6 +259,44 @@ If a batch of events makes no sense for the ticket, for example `RESUMED` arrivi
 Run one worker per database. Storage is SQLite through Node's built-in `node:sqlite`, which needs Node 22.13 or later and prints an experimental warning on Node 22.
 
 **Cleanup** runs hourly and permanently deletes tickets, with their events and deliveries, once they have been resolved, with no new events, for `WORKER_RETENTION_DAYS`. The time counts from when the worker received the last event, so importing old tickets doesn't delete them at once. Open tickets are never deleted, and neither is one with a webhook still being sent. To reopen a deleted ticket, send its full history again with a `policyId`. SQLite reuses the freed space, so the file stops growing but doesn't shrink; run `VACUUM` on it with the worker stopped to shrink it.
+
+### Jira
+
+The worker can take its events straight from Jira Cloud, including Jira Service Management. Each webhook Jira sends becomes the matching ticket events, and the issue key becomes the ticket ID.
+
+1. Describe your projects and statuses in a JSON file, and set `JIRA_CONFIG_FILE` to its path:
+
+   ```json
+   {
+     "projects": { "SUP": "standard-us-business" },
+     "pausedStatuses": { "Waiting for customer": "WAITING_ON_CUSTOMER", "Pending": "PENDING_VENDOR" },
+     "resolvedStatuses": ["Resolved", "Closed", "Done", "Canceled"],
+     "priorities": { "Highest": "P1", "High": "P2" }
+   }
+   ```
+
+   `projects` maps project keys to policies, `pausedStatuses` maps statuses to pause reasons, and `priorities` maps Jira's names to the policy's. Issues in other projects are ignored.
+2. Set `JIRA_WEBHOOK_SECRET` to a random value, for example from `openssl rand -hex 32`.
+3. In Jira, a site admin creates a webhook under **System > WebHooks** with the URL `https://<your host>/jira/webhook`, the same secret, and these events: issue **created**, **updated** and **deleted**, and comment **created**.
+
+Jira needs a public HTTPS address with a valid certificate, so put a reverse proxy in front of the worker. Expose only `/jira/webhook`, not the rest of the worker's API.
+
+| In Jira | In the SLA |
+| --- | --- |
+| Issue created | The clocks start, at the issue's creation time |
+| Moved to a status in `pausedStatuses`, or out of it | Paused, or resumed |
+| Moved to a status in `resolvedStatuses`, or that Jira itself counts as done | Resolved |
+| Moved out of such a status | Reopened |
+| Priority changed | Priority changed |
+| First public comment by an agent | First response |
+| Issue deleted, or moved to another key | Resolved under the old key |
+
+What to know before relying on it:
+
+- **First response** is a comment by someone other than the reporter. Internal notes, portal customers and apps don't count. Jira has been [reported](https://community.developer.atlassian.com/t/jira-webhooks-arrive-with-incorrect-jsdpublic/37074) to sometimes mark internal notes as public in webhooks, which would stop the first-response clock early.
+- **Issues that already existed** are picked up at their next change, not all at once. Their earlier history is unknown: they count from creation, without past pauses. One that is paused or resolved at that point counts as such since its creation.
+- **Out of order or lost webhooks:** one that arrives before an earlier one gets a 409, so that Jira sends it again 5 to 15 minutes later. If an earlier one never arrives, the ticket is brought to the status Jira reports from the second retry on.
+- A priority that the policy doesn't define is ignored, with a warning in the log.
 
 ### Metrics
 

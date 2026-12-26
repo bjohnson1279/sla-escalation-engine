@@ -58,8 +58,10 @@ services:
       WORKER_REMINDER_LIMIT: ${WORKER_REMINDER_LIMIT:-}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
       SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
-      # A path inside the container, so mount the file too.
+      JIRA_WEBHOOK_SECRET: ${JIRA_WEBHOOK_SECRET:-}
+      # Paths inside the container, so mount the files too.
       WORKER_TARGETS_FILE: ${WORKER_TARGETS_FILE:-}
+      JIRA_CONFIG_FILE: ${JIRA_CONFIG_FILE:-}
     volumes:
       - worker-data:/app/data
     healthcheck:

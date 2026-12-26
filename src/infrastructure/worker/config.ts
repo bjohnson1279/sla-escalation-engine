@@ -4,6 +4,7 @@ import { SlaPolicyConfigSchema } from '../../application/schemas.js';
 import { DEFAULT_POLICIES } from '../../domain/default-policies.js';
 import { EscalationEngine } from '../../domain/escalation-engine.js';
 import type { SlaPolicyConfig } from '../../domain/types.js';
+import { checkJiraConfig, JiraConfigSchema, type JiraConfig } from './jira.js';
 import { parseWebhookSecret } from './webhook.js';
 
 const WebhookUrlSchema = z.string().refine((value) => {
@@ -40,6 +41,8 @@ const EnvSchema = z.object({
   WEBHOOK_SECRET: WebhookSecretSchema.optional(),
   SLACK_WEBHOOK_URL: SlackUrlSchema.optional(),
   WORKER_TARGETS_FILE: z.string().min(1).optional(),
+  JIRA_CONFIG_FILE: z.string().min(1).optional(),
+  JIRA_WEBHOOK_SECRET: z.string().min(16, 'must be at least 16 characters').optional(),
   WORKER_API_TOKEN: z.string().min(24, 'must be at least 24 characters'),
   WORKER_DB_PATH: z.string().min(1).default('./data/worker.db'),
   WORKER_POLICIES_FILE: z.string().min(1).optional(),
@@ -103,6 +106,31 @@ export function loadTargets(path: string | undefined): ReadonlyMap<string, Webho
     throw new Error(`Invalid webhook targets in ${path}:\n${listProblems(result.error)}`);
   }
   return new Map(Object.entries(result.data));
+}
+
+/** Load the Jira settings, or null when the connector is off. */
+export function loadJira(
+  config: WorkerConfig,
+  policies: readonly SlaPolicyConfig[],
+): { config: JiraConfig; secret: string } | null {
+  const { JIRA_CONFIG_FILE: path, JIRA_WEBHOOK_SECRET: secret } = config;
+  if (path === undefined && secret === undefined) {
+    return null;
+  }
+  if (path === undefined || secret === undefined) {
+    throw new Error(
+      'Invalid worker configuration:\n  Set both JIRA_CONFIG_FILE and JIRA_WEBHOOK_SECRET, or neither.',
+    );
+  }
+  const result = JiraConfigSchema.safeParse(JSON.parse(readFileSync(path, 'utf8')));
+  if (!result.success) {
+    throw new Error(`Invalid Jira configuration in ${path}:\n${listProblems(result.error)}`);
+  }
+  const problems = checkJiraConfig(result.data, policies);
+  if (problems.length > 0) {
+    throw new Error(`Invalid Jira configuration in ${path}:\n  ${problems.join('\n  ')}`);
+  }
+  return { config: result.data, secret };
 }
 
 /** Names that no milestone notifies, which usually means a typo. */
